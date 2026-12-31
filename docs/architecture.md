@@ -149,7 +149,7 @@ forecaster fan-out, aggregation, and publish all draw from that one budget.
         ┌────────────────────────────────────────────────┐
         │  1. RESEARCH  (ResearchOrchestrator.run_research)│
         │  Providers fan out in parallel:                  │
-        │    - AskNews (primary, summarized to a briefing) │
+        │    - AskNews (only primary, summarized)          │
         │    - OpenAI native search                        │
         │    - Gemini grounded search                      │
         │    - financial data (yfinance / FRED)            │
@@ -160,18 +160,19 @@ forecaster fan-out, aggregation, and publish all draw from that one budget.
                                  │  research bundle
                                  ▼
         ┌────────────────────────────────────────────────┐
-        │  2. GAP-FILL  (two passes, run concurrently)     │
-        │    v1: analyzer finds gaps → parallel searches   │
-        │    v2: agentic tool loop (bounded, driver LLM)   │
-        │  Each appends its own section; both soft-fail.   │
+        │  2. AGENTIC RESEARCH                             │
+        │  Opus researches with a bounded tool loop.       │
         └────────────────────────────────────────────────┘
                                  │  enriched bundle
                                  ▼
         ┌────────────────────────────────────────────────┐
         │  3. FORECASTER FAN-OUT                           │
-        │  N forecaster LLMs run in parallel, each capped  │
-        │  by FORECASTER_SOFT_DEADLINE. Type-specific      │
-        │  runner per question (binary/MC/numeric/date).   │
+        │  Opus continues its research conversation;       │
+        │  Astra and Sol then read the bundle, transcript  │
+        │  and any pages Opus opened while forecasting.    │
+        │  Each capped by FORECASTER_SOFT_DEADLINE.        │
+        │  Type-specific runner per question               │
+        │  (binary/MC/numeric/date).                       │
         └────────────────────────────────────────────────┘
                                  │  N reasoned predictions
                                  ▼
@@ -185,7 +186,7 @@ forecaster fan-out, aggregation, and publish all draw from that one budget.
         ┌────────────────────────────────────────────────┐
         │  5. AGGREGATION  (CONDITIONAL_STACKING)          │
         │  Measure spread across forecasters.              │
-        │  Low spread OR stacking disabled → MEDIAN.       │
+        │  Low spread OR stacking disabled → MEAN.         │
         │  High spread + stacking on → crux + targeted     │
         │  search + stacker LLM rewrite.                   │
         │  Per-bin members (Mantic small grids) → MEAN.    │
@@ -230,7 +231,7 @@ marker, because an unharvestable forfeit is gone at the 90-day log expiry.
 
 ### 0. Close-derived time budget
 
-The budget is granted at intake by `metaculus_bot/time_budget.py`, before any spend: `total_s = min(PER_QUESTION_WALL_CLOCK_DEADLINE, close_time − now − PUBLISH_RESERVE_SECONDS)`, so the static 3510 s deadline is now only the UPPER bound on a question's budget (non-publishing runs, the backtests and ablations, keep exactly the static budget; `close_aware` gates on `publish_reports_to_metaculus`). Three consequences: (a) **intake skip**: a question whose budget is non-positive, or close-limited below `TIME_BUDGET_MIN_VIABLE_S`, is skipped before any research or forecaster spend (counted under `publish_skipped_closed`: latency cost us the question, however early we noticed); (b) **fast path**: below `TIME_BUDGET_FAST_PATH_THRESHOLD` (= the full pipeline's configured worst case) the slow optional search providers and BOTH gap-fill passes are dropped, and the resolution-source fetcher's two expensive escalation rungs (the Chromium render, the paid `url_context` read) decline with a `fast_path` skip while its direct fetch and cheap rungs still run, counted by the alertable `time_budget_fast_path`; (c) **research-phase deadline**: the provider phase and each gap-fill pass are bounded by `RESEARCH_PHASE_BUDGET_SHARE` of the remaining budget, cancelling stragglers (`RESEARCH_PHASE_DEADLINE` WARN; off the fast path such cuts count under the alertable `research_budget_cuts`). Every question logs a `TIME_BUDGET` marker; the loud markers (`TIME_BUDGET_FAST_PATH`, `GAP_FILL_SKIPPED_FOR_BUDGET`, `GAP_FILL_V1/V2_CUT_FOR_BUDGET`) all have telemetry-archive specs.
+The budget is granted at intake by `metaculus_bot/time_budget.py`, before any spend: `total_s = min(PER_QUESTION_WALL_CLOCK_DEADLINE, close_time − now − PUBLISH_RESERVE_SECONDS)`, so the static 3510 s deadline is now only the UPPER bound on a question's budget (non-publishing runs, backtests keep exactly the static budget; `close_aware` gates on `publish_reports_to_metaculus`). Three consequences: (a) **intake skip**: a question whose budget is non-positive, or close-limited below `TIME_BUDGET_MIN_VIABLE_S`, is skipped before any research or forecaster spend (counted under `publish_skipped_closed`: latency cost us the question, however early we noticed); (b) **fast path**: below `TIME_BUDGET_FAST_PATH_THRESHOLD` (= the full pipeline's configured worst case) the slow optional search providers and the agentic loop are dropped, and the resolution-source fetcher's two expensive escalation rungs (the Chromium render, the paid `url_context` read) decline with a `fast_path` skip while its direct fetch and cheap rungs still run, counted by the alertable `time_budget_fast_path`; (c) **research-phase deadline**: the provider phase and agentic loop are bounded by `RESEARCH_PHASE_BUDGET_SHARE` of the remaining budget, cancelling stragglers (`RESEARCH_PHASE_DEADLINE` WARN; off the fast path such cuts count under the alertable `research_budget_cuts`). Every question logs a `TIME_BUDGET` marker; the loud markers (`TIME_BUDGET_FAST_PATH`, `GAP_FILL_SKIPPED_FOR_BUDGET`, `GAP_FILL_V2_CUT_FOR_BUDGET`) all have telemetry-archive specs.
 
 The budget is granted at the top of `_research_and_make_predictions`, before research starts,
 because research, fan-out, aggregation and publish all draw from the one budget and research
@@ -249,30 +250,33 @@ floor's counter alone.
 ### 1. Research fan-out
 
 `run_research` (`forecaster.py`) delegates to a `ResearchOrchestrator`
-(`research/orchestrator.py`). It picks one primary provider by priority (AskNews in
-prod, then Exa, then Perplexity, then a stub) and runs several additional providers
-alongside it in parallel, each behind its own env flag. AskNews returns raw article
+(`research/orchestrator.py`). AskNews is the only primary provider. Auto mode
+uses an empty primary stub when its credentials are unavailable, and
+`RESEARCH_PROVIDER=none` selects that stub even when they are present; forcing
+AskNews without its credentials raises an error. A failed AskNews request does
+not switch to Perplexity or Exa. Several add-on providers run alongside it in
+parallel, each behind its own env flag. Exa remains available to agentic gap-fill
+v2's `search_web` tool. AskNews returns raw article
 text and gets summarized into an analyst briefing inline; the other providers write
 their own prose and pass through as-is. See [research.md](research.md) for provider
 selection, gating, and the shared-vs-personal API-key routing.
 
-### 2. Gap-fill (two passes)
+### 2. Agentic research
 
-After the first-pass bundle is assembled, two gap-fill passes run concurrently in one
-`asyncio.gather` inside `run_research` (`orchestrator.py`), so the research phase costs `max(v1, v2)`
-in wall-clock, not the sum:
+After first-pass research, an Opus driver runs a bounded research loop with search,
+fetch, document, image and Python tools. It appends findings and supplies its visible
+transcript to the other members. See [agentic_gap_fill.md](agentic_gap_fill.md).
 
-- **v1** (`research/targeted.py`): an analyzer LLM reads the bundle, names up to a few
-  factual gaps, then resolves each with a parallel web search. Appends a
-  `## Targeted Gap-Fill (second pass)` section.
-- **v2** (`research/agentic/`): a bounded agentic tool loop. A driver LLM privately
-  dry-runs the forecast to find what to verify, then iterates over search/fetch/read
-  tools within a wall deadline and tool-call cap. Appends an
-  `## Agentic Research Findings` section, led by a corrections block.
-
-Both are wrapped so a failure in one never zeroes the other or kills the forecast.
-Both are on in prod. See [agentic_gap_fill.md](agentic_gap_fill.md) for the v2 loop,
-tools, and telemetry.
+`run_agentic_loop` receives a `ResearchProtocol` that owns the offered tool schemas,
+call admission, text-only turn handling, stop condition, budget line, finalization
+and protocol archive. Its default is `SimpleProtocol`, which keeps the production
+research behavior. The interface lives in `research/agentic/protocol.py` and does
+not import the backtest package. The research protocol bench injects `RigorProtocol`
+from `backtest/live/rigor/` through the same loop. The live
+runner takes one briefing snapshot per question, runs both arms with isolated
+workspaces and caches, continues each session into a forecast, and writes rows and
+traces to a prospective backtest run directory. It does not publish. Resolutions
+can be refreshed later and stored forecasts scored without a new model call.
 
 The orchestrator also builds a provider-diagnostics block that is deliberately
 withheld from the forecaster-facing text (so it never pollutes prompts) but is
@@ -284,6 +288,10 @@ gap-fill v2 driver brief; it rides down to `route_after_forecasts`, which re-app
 the comment-bound `research_report` strings only.
 
 ### 3. Forecaster fan-out
+
+Opus continues the research conversation to forecast, with its research tools still available. Astra and
+Sol start when that turn ends and read the bundle, the visible transcript and any late tool results. `PeerHandoff`
+prepares their inputs once, and they stop waiting while the budget still holds a full `FORECASTER_SOFT_DEADLINE`. On Mantic Opus is the sole normal member, with Sol as fallback.
 
 Each forecaster LLM runs through `_forecaster_with_soft_deadline` (`forecaster.py`),
 which caps a single model at `FORECASTER_SOFT_DEADLINE` so one stuck
@@ -336,8 +344,9 @@ build, CDF-space aggregation (`numeric_view` at every routing site) and publish 
 with `is_date` set so the comment renders dates through the framework formatter. Nominal bounds
 are read from the API's `scaling` block and never derived for a date question. The analysis
 side stays date-free by decision, each at an explicit seam: the backtest
-(`backtest/question_prep.py`), the ablation harness (`ablation/run_pdf.py`), the residual
-dataset (`performance_analysis/collector.py`) and the ghost scorer (`scripts/score_ghosts.py`);
+manifest (`backtest/manifest.py`, which accepts binary, multiple-choice, numeric and discrete
+questions only), the residual dataset (`performance_analysis/collector.py`), reusable ghost parsing and CDF helpers
+(`performance_analysis/ghosts.py`), and the report scorer (`scripts/score_ghosts.py`);
 see `docs/performance_analysis.md` "Date questions are excluded from the dataset". Detail:
 [numeric_pipeline.md](numeric_pipeline.md) and `docs/operations.md` "Date questions".
 
@@ -356,7 +365,7 @@ Per-bin members are aggregated by the pointwise MEAN of their CDFs, the linear o
 rather than the median (section 5 below); the 201-point Metaculus continuous path and every
 Metaculus question are untouched because the gate is false for them by construction.
 
-The ensemble is a handful of forecaster LLMs, one per vendor. The exact roster
+The ensemble is a handful of forecaster LLMs. The exact roster
 rotates often, so **read `metaculus_bot/llm_configs.py` for the current list** rather
 than trusting any names written here. Support models (summarizer, parser, stacker,
 disagreement analyzer) live in the same file. The standing design rule, each support
@@ -380,7 +389,7 @@ other publications continue. The guard lives in `_research_and_make_predictions`
 counter into the exit status.
 
 The threshold is the `min_forecasters_to_publish` constructor argument, defaulting to the
-module constant for production. Tests and the benchmark harnesses override it, because a
+module constant for production. Tests override it, because a
 2-model ensemble would otherwise always fail the guard, and a threshold above the roster
 width logs a warning at construction since every question would then fail. The framework
 has had its own success-rate gate since 0.2.92: `_handle_errors_in__run_individual_question`
@@ -391,7 +400,7 @@ single-survivor publish on any roster wider than two, contradicting
 `MIN_FORECASTERS_TO_PUBLISH`, so the constructor pins `required_successful_predictions=0.0`
 and this guard stays the sole arbiter of whether a degraded ensemble publishes.
 
-When the threshold is 1, a lone survivor publishes: the median of one forecast is
+When the threshold is 1, a lone survivor publishes: the aggregate of one forecast is
 that forecast. Because the spread metrics in `spread_metrics.py` require at least two
 predictions and raise otherwise, `route_after_forecasts` (`stacking_route.py`)
 short-circuits the n == 1 case before spread computation and stacking and hands the
@@ -453,24 +462,26 @@ would silently drop a member instead.
 The default strategy is `CONDITIONAL_STACKING` (set in `cli.py`'s `main`). Conceptually:
 
 - Compute the spread across the N forecasts (`spread_metrics.compute_spread`).
-- **Low spread**: return the MEDIAN of the raw per-model predictions. The one exception is a
-  question elicited per bin (the Mantic coarse grids of section 3): its members are combined
+- **Low spread**: return the mean of the raw per-model predictions. A
+  question elicited per bin (the Mantic coarse grids of section 3) has its members combined
   by the pointwise MEAN of their CDFs (`_numeric_combine_strategy`, `aggregation_pipeline.py`),
   because the pointwise median of three sharp per-bin members is the middle member's CDF
   outright, the platform floor on the bins the other two believed, and the mean keeps every
-  believed bin at least a third of its mass. Percentile members keep the MEDIAN on both
-  platforms. On every numeric, discrete or date question the `NUMERIC_AGGREGATE` marker's
-  `method=` records which rule ran: `mean` (pooled per-bin members), `median`, `stacked` or
+  believed bin at least a third of its mass. Since December 2026 production pools percentile
+  members by the MEAN too, on both platforms (backlog decision-40 "Pointwise mean of CDFs for numeric
+  and discrete"); the per-bin rule still matters under an explicit MEDIAN strategy. On every numeric, discrete or date question the `NUMERIC_AGGREGATE` marker's
+  `method=` records which rule ran: `mean` (production's rule for every CDF question since December 2026, and per-bin members on any strategy), `median`, `stacked` or
   `single`; `unrecorded` means the aggregation never recorded a method and is a bug signal.
 - **The Mantic tail floor, last of all**: whichever path produced the aggregate, a Mantic
   numeric, discrete or date distribution then passes through `floor_published_tails`
   (`numeric/out_of_range_floor.py`) in `TemplateForecaster._aggregate_predictions`
-  (`forecaster.py`), the one seam every aggregation path (stacked, base-combine, median
+  (`forecaster.py`), the one seam every aggregation path (stacked, base-combine, base-combine
   fallback, single survivor, simple) returns through, so the publish gate, the comment and the
   marker all read the floored CDF, and the published tails and the combine method are logged
   once there (`member_forecast.py`). It raises each OPEN tail to at least
-  `MANTIC_OUT_OF_RANGE_TAIL_FLOOR` (`constants.py`, 0.05) as far as the other tail leaves room,
-  never reduces a tail, and leaves closed bounds and every Metaculus aggregate untouched. Mantic
+  `MANTIC_OUT_OF_RANGE_TAIL_FLOOR` (`constants.py`, 0.05) on Mantic and
+  `METACULUS_OUT_OF_RANGE_TAIL_FLOOR` (0.02) on Metaculus, as far as the other tail leaves room;
+  it never reduces a tail and leaves closed bounds untouched. Mantic
   scores an out-of-range resolution against a fixed 0.05 reference, so the structural 1% tail the
   percentile path publishes would score −80.5 there. The marker carries both the raw and the
   floored tails (`oor_*_raw`, `tail_floor`). Rule, cap arithmetic and receipts:
@@ -481,7 +492,7 @@ The default strategy is `CONDITIONAL_STACKING` (set in `cli.py`'s `main`). Conce
   uses), then hand the full base-model reasonings plus that research to a stacker LLM that
   rewrites the forecast (`stacking.run_stacking_binary` / `_mc` / `_numeric`). The fallback
   ladder is primary `STACKER_LLM` under `STACKER_SOFT_DEADLINE` → `STACKER_FALLBACK_LLM` under
-  `STACKER_FALLBACK_SOFT_DEADLINE` → MEDIAN, driven by `stack_predictions`
+  `STACKER_FALLBACK_SOFT_DEADLINE` → the MEAN base combine, driven by `stack_predictions`
   (`aggregation_pipeline.py`).
 
 Spread thresholds live in `constants.py`, one per question type:
@@ -494,9 +505,10 @@ Spread thresholds live in `constants.py`, one per question type:
 `test_bot_basic`) set `BINARY_STACKING_ENABLED`, `MC_STACKING_ENABLED`, and
 `NUMERIC_STACKING_ENABLED` to `false`, so even when spread exceeds the threshold, the per-type gate in
 `route_after_forecasts` (`stacking_route.py`) bypasses the stacker and forces the
-MEDIAN path. In effect, **prod runs MEDIAN of the raw forecasts.** The stacker chain
+base-combine path. In effect, **prod publishes the MEAN of the raw forecasts for binary and multiple choice and the
+pointwise MEAN of the members' CDFs for numeric, discrete and date questions**. The stacker chain
 stays fully wired and is exercised in
-backtests and ablation runs. `AggregationPipeline` owns the aggregation configuration,
+production tests. `AggregationPipeline` owns the aggregation configuration,
 per-question metadata, and counters. Its explicit operations are `base_combine`,
 `stack_predictions`, and `simple_combine`. The framework-required
 `TemplateForecaster._aggregate_predictions` hook selects the appropriate operation;
@@ -539,14 +551,14 @@ triggered by the `single_forecaster` skip reason rather than the prediction coun
 stacker's lone output shares that branch and is never floored); the per-model summary bullet
 keeps the raw value; an actual move logs
 `THIN_PUBLISH_FLOOR: question=... raw=... clamped=... survivors=1` (harvested as
-`thin_publish_floor`); and a multi-member median is never floored, because median-of-1 has no
+`thin_publish_floor`); and a multi-member aggregate is never floored, because an aggregate of one has no
 variance reduction, which is the whole justification. The motivating miss and the sweep that
 priced the rule: `docs/performance_analysis.md` "Receipts behind the survivor-conditional
 markers".
 
 #### An unmeasurable spread is its own case
 
-An UNMEASURABLE spread (non-positive normalizing denominator) reports `inf` and logs `SPREAD_UNDEFINED`, and `route_after_forecasts` treats it as its own case: MEDIAN with skip reason `spread_undefined`, spending no crux extraction / targeted search / stacker call on a question where nothing was measured. It used to report `0.0`, which read as an affirmative "the models agree" and published the marker `spread_below_threshold`: a measurement failure disguised as agreement. Latent in prod (the per-type gates are off) but live in backtests and ablation.
+An UNMEASURABLE spread (non-positive normalizing denominator) reports `inf` and logs `SPREAD_UNDEFINED`, and `route_after_forecasts` treats it as its own case: the MEAN base combine with skip reason `spread_undefined`, spending no crux extraction / targeted search / stacker call on a question where nothing was measured. It used to report `0.0`, which read as an affirmative "the models agree" and published the marker `spread_below_threshold`: a measurement failure disguised as agreement. Latent in prod (the per-type gates are off) but covered by aggregation tests.
 
 
 ### 6. Published comment
@@ -566,13 +578,41 @@ the trim anchor and the parser markers survive.
 #### Comment trimming
 
 `metaculus_bot/comment/trimming.py` enforces the platform's character limits: `trim_section` for
-one section, `trim_comment` for the assembled whole. The budgets come from `constants.py`
-(`SUMMARY_SECTION_CHAR_LIMIT`, `RESEARCH_SECTION_CHAR_LIMIT`, `FORECASTS_SECTION_CHAR_LIMIT`,
-`COMMENT_CHAR_LIMIT`), and `_section_budget` maps a section name to its own budget so the
-parser-critical FORECASTS section is not starved by a uniform cap. The module-private
-`_COMMENT_HEAD_BUDGET` (10,000 chars) is sized to seat the summary with a safety margin while
-leaving most of the budget to the tail, which is where the `STACKED=<bool>` marker and as many R1
-rationales as fit live.
+one section and `trim_comment` for the assembled whole. The publication path preserves every
+section through composition, then applies `COMMENT_CHAR_LIMIT` once to the complete comment after
+metadata and disclosure markers have been added. `trim_section` retains the configured
+`SUMMARY_SECTION_CHAR_LIMIT`, `RESEARCH_SECTION_CHAR_LIMIT`, and `FORECASTS_SECTION_CHAR_LIMIT` for
+explicit standalone callers; they do not pre-trim published comments. Comments that fit the
+149,999-character repository limit remain byte-identical. On overflow, the allocator trims whole
+research paragraphs first, summary prose after the parser boundary next, and rationale bodies only
+after that, preserving model attribution and each structured forecast block where they fit.
+It keeps summarizer failure banners, complete driver-reported correction blocks, provider diagnostics,
+and the complete `render_findings` pending-leads block. The pending-leads renderer adds paired hidden
+HTML boundary comments so the allocator can preserve the heading and every unresolved-source entry
+without inferring the block from its prose.
+
+`TemplateForecaster._create_comment` owns the framework's report composition. This override is
+required because `ForecastBot._create_comment` replaces comments above 150,000 characters with the
+first 2,000 characters before the repository's final allocator can run. The override reuses the
+framework's section renderers and leaves the complete assembled text intact until
+`_create_unified_explanation` appends the publication markers and calls `trim_comment`.
+If the required model and JSON forecast blocks themselves cannot fit, the bounded fallback keeps
+the readable final prediction when it fits beside publication disclosures; otherwise it names the
+published report as the location of the full forecast. It omits rationale detail and adds
+`EXPLANATION_DETAIL=unknown`. The parser records that explicit state and does not infer attribution
+for the missing rationale. Provider diagnostics run to the end of their research collection (a level-2
+`## Report N Research` heading, which collection content can never produce), so when the disclosures
+themselves exceed the budget the last rendering drops them, logs a warning, and keeps only the
+prediction pointer and markers. The typed prediction stays on the ordinary report path, independent of
+comment length. A large multiple-choice distribution can exceed the comment budget even when each
+option label is within the backend's ordinary label limit, so the fallback points to the published
+report rather than presenting an incomplete distribution. Tests exercise `forecast_questions`
+through aggregation and report creation as well as direct comments just below and above both the
+repository and framework thresholds, including a large supported-shape multiple-choice report.
+
+The module-private `_COMMENT_HEAD_BUDGET` (10,000 chars) applies only to the historical
+summary-and-tail fallback for unstructured comments. Structured published comments use the full
+budget and preserve their summary and parser markers before trimming research and rationale.
 
 Everything the trim protects is something `performance_analysis` later parses back out of the
 published comment: each rationale's `Model: openrouter/<provider>/<name>` line (keyed on by
@@ -674,20 +714,30 @@ What the bot takes from the framework, and the one place it overrides it:
   (forecast on its epoch-seconds view, `numeric/date_axis.py`; `ConditionalQuestion` stays
   unsupported).
 - Prediction types: `ReasonedPrediction`, `BinaryPrediction`, and friends.
-- Research helpers: `AskNewsSearcher`, `SmartSearcher`.
+- Research helpers: `AskNewsSearcher` for the AskNews primary; Exa search is used by
+  the agentic gap-fill v2 tool backend.
 - Numeric: `NumericDistribution`, `Percentile`. We subclass `NumericDistribution` as
   `PchipNumericDistribution` (`numeric/pchip_processing.py`) to override `get_cdf()` (the
   method ft 0.2.92's publish and aggregate paths call, with `.cdf` a deprecated property that
   delegates to it) so it returns our pre-computed `PCHIP_CDF_POINTS`-point PCHIP CDF. The
   framework's own CDF builder is used only on the fallback path.
 
+The offline backtest framework (`metaculus_bot/backtest/`, see `docs/operations.md` "Backtesting") does not run
+`TemplateForecaster` or send its forecaster calls through `GeneralLlm`, for three reasons. The bot wraps every
+forecaster call in a per-call deadline and a per-question time budget. A Batch API reply never passes through litellm,
+so litellm's cost tracking would not see it. Experiments with several draws or dependent rounds do not fit one bot
+object. Instead, `backtest/model_call.py` calls `litellm.acompletion` directly in sync mode and `backtest/batch_call.py`
+calls OpenRouter's batch endpoint. Each reply then goes through the same reply-to-prediction functions the production
+runners use (`binary_prediction_from_reply`, `mc_prediction_from_reply`, `numeric_prediction_from_reply` in
+`forecaster_runners.py`), with a `GeneralLlm` salvage parser because the extraction ladder takes one. The production
+experiment combines members through `AggregationPipeline.base_combine` and `floor_published_tails`.
+
 ### Harness seams on the constructor
 
 Three constructor details exist for the harnesses and the framework rather than for the
-per-question pipeline. `self.name` is declared on the instance because the benchmark and
-backtest harnesses tag each bot with a display name (`benchmark/bot_factory.py` sets
-`bot.name = spec["name"]`, and `backtest.py` filters on it); declaring it makes the attribute
-statically known instead of needing scattered type ignores. `metaculus_client` is the client
+per-question pipeline. `self.name` is declared on the instance and defaults to the class name.
+The benchmark harness that set a display name on each bot has been deleted, and nothing in the
+repo or in forecasting-tools reads the attribute now. `metaculus_client` is the client
 the framework uses for the tournament fetch and every publish POST: `None` keeps its default
 Metaculus client, and mantic mode injects a `ManticClient` (see "Entry points" above).
 `required_successful_predictions=0.0` disables the framework's own success-rate gate so the
@@ -695,117 +745,9 @@ min-forecasters guard is the sole arbiter of a degraded publish (section 4 above
 
 ### The offline end-to-end test (`tests/test_offline_e2e_forecast.py`)
 
-The breaking-dependency tripwire. The litellm 1.92 crash (`acompletion(tools=...)` eagerly
-imports a proxy MCP handler needing `fastapi`, which we do not install) fired only when the real
-call EXECUTED with `tools=`, so a plain `import litellm` smoke test would not have caught it, and
-the agentic gap-fill v2 loop, the only `tools=` caller, soft-failed to `""` so nothing went red in
-CI. The test therefore drives the REAL code paths of every external dependency on the forecast
-critical path (research, forecaster fan-out, aggregation, gap-fill v1 and v2) and stubs ONLY the
-outermost network boundary, the socket-opening client call. If a dep upgrade breaks an import, a
-transform or a call path anywhere in that stack, this test goes red.
-
-**The two seams.** The LLM seam is a routing wrapper rather than a global mock, because the
-pipeline makes many heterogeneous LLM calls that each need a DIFFERENT valid canned response
-(binary, numeric and MC forecaster blocks, summarizer prose, gap-fill v1 gap JSON, native-search
-prose, the agentic v2 driver's tool calls, the parser salvage), and a single
-`litellm.mock_response` cannot satisfy all of them. Both `acompletion` chokepoints are patched
-with a router that inspects the outgoing `model` and `messages` (the system-prompt text identifies
-the call type), picks the matching canned text and forwards to the REAL
-`litellm.acompletion(**kwargs, mock_response=<routed>)`. Forwarding to real litellm is
-load-bearing: it executes all real litellm import, transform and tools-path code, which is what
-catches the fastapi class of bug, while short-circuiting only the network. The v2 driver path adds
-`mock_tool_calls` so the loop gets a real tool-call-shaped response. The provider seam stubs each
-research provider's external client (AskNews SDK, google-genai `Client`, aiohttp session, Exa
-client) at its lowest boundary, so our formatting and parsing code runs for real but no socket
-opens; the autouse network-egress guard in `tests/conftest.py` is the backstop, turning a missed
-stub into a clear `RuntimeError` rather than real spend.
-
-**Coverage.** Binary, numeric and MC each run the full `forecast_questions` to
-`_research_and_make_predictions` pipeline offline and produce a published-shape `ForecastReport`.
-Real code executed per question: the whole research fan-out (AskNews plus summarizer, native
-search, Gemini grounded, the financial-data classifier, the prediction-market snapshot across four
-platforms, the resolution-source fetch), gap-fill v1 (analyzer plus parallel resolvers), gap-fill
-v2 (the agentic tool loop, driving REAL `litellm.acompletion` with `tools=`), the forecaster
-fan-out through the value-extraction ladder at rung=block, and CDF/MC post-processing plus
-aggregation. Stacking is prod-disabled (the three `*_STACKING_ENABLED` flags default off and are
-not set here), so the median/skipped aggregation path runs, which is the production default.
-Partially exercised: the stacker LLM itself (crux, targeted search, stacker) is not driven, because
-prod runs with stacking disabled, and `tests/test_conditional_stacking.py` covers that mechanism;
-rendered-fetch (headless Chromium) and `read_document` (Gemini `url_context`) inside the agentic
-loop fire only if the driver requests them, and the scripted driver concludes without them, so
-those rungs are unit-tested in `tests/test_agentic_tools.py` instead.
-
-**Why each fixture is shaped the way it is.** The test keeps one line of why apiece; the receipts
-are here.
-
-- `_RESOLUTION_URL`: a fetchable URL in the resolution criteria is what exercises the
-  resolution-source provider (extract, fetch, trafilatura extract). The example.com and
-  example.gov names are RFC-2606 reserved, the aiohttp session is stubbed so no socket opens, and
-  the provider's SSRF-preflight `getaddrinfo` is patched to a public IP.
-- The canned forecaster and stacker blocks: kept byte-for-byte in sync with the STRUCTURED FORECAST
-  schemas (`metaculus_bot/structured_output_schema.py`) so the binary, MC and numeric extractors
-  all land rung=block. Mirrors `tests/pipeline_test_helpers.py`'s canned reasonings.
-- `_CANNED_QUERY_AUTHOR`: the prediction-market query author wants
-  `{"synonyms": [...], "framings": [...]}`. Anything else, prose or a shape `parse_query_author`
-  rejects, makes the stage report a lost source, which bumps the market provider's source-loss
-  counter and fails `_assert_pipeline_ran`'s `alertable_count == 0`.
-- `_CANNED_GAP_ANALYZER`: graded to pass the gap-fill v1 triage (`answerable_now` true,
-  `already_in_first_pass` false, `same_need_as` null) so the resolver path runs. Drop either boolean
-  grade and `triage_gaps` discards the gap as `schema` before any resolver call.
-- `_REQUIRED_OK_PROVIDERS`: verified empirically (all three question types, INFO logs) to be
-  identical, with asknews, native_search, gemini_search and resolution_source all landing `ok`
-  while financial_data legitimately returns `empty` on a non-financial question, so financial_data
-  is not asserted `ok`. prediction_market does render rows off the stubbed off-topic payloads but
-  is left out of the set anyway: whether it renders is the canned RANKING's call, not a statement
-  about the provider's health, and pinning it would make the set assert a test fixture. A dep break
-  that errors any required provider is swallowed into `status="errored"` by the orchestrator, so
-  this set is the direct catch for the non-litellm dependency class (google-genai, asknews,
-  aiohttp).
-- The off-topic market payloads: EVERY venue must return a POPULATED payload, and each must carry
-  the liquidity fields `provider_health` declares for it. An EMPTY catalogue from a SUCCESSFUL
-  fetch is a degradation in its own right (a dead response parser, or a silently emptied index),
-  and `provider_health`'s `catalogue_empty` signal alerts on it by design, so an empty stub both
-  trips that alert and skips the pool assembly the suite exists to exercise; a venue-complete
-  payload set is also what a healthy prod run looks like, so the pipeline under test is the one
-  prod runs rather than a degraded corner of it. The liquidity fields are equally load-bearing:
-  `market_field_contract` fires when a declared field is absent from 100% of a venue's POOL rows,
-  which is every row a populated payload produces whether or not the ranker keeps any of them, and
-  every real open Kalshi market carries `volume_fp` and `open_interest_fp` (1,504 of 1,504
-  measured), so a stub without them describes a payload that does not exist.
-- The Manifold search listing carries no description, which is why the enrichment fan-out exists,
-  and the detail record is where the rules text comes from. Its two endpoints are routed in order,
-  detail path first, because a substring test for "manifold" alone would serve the detail request
-  the search listing's array and leave every candidate title-only.
-
-**What `_assert_pipeline_ran` pins.**
-
-- `alertable_count == 0`: the sum of every degradation counter (forecasters dropped, publish
-  failures, stacker fallbacks, research-provider failures, gap-fill v1 and v2 errors). The orchestrator
-  SWALLOWS provider exceptions into `status="errored"` plus a counter bump rather than re-raising,
-  so a broken provider dep would otherwise pass silently. This is the tripwire for it.
-- `EXTRACTION_RUNG rung=block`: the forecaster's canned block parsed at rung 1, so the
-  value-extraction ladder ran for real over real model output.
-- `GAP_FILL_V2 ... error=None`: the agentic v2 loop executed and did not crash, which directly
-  asserts the fastapi class of bug is absent, since a dead-on-arrival import error would stamp
-  `error=<repr>` on every question. `tool_calls` must be at least 1 as well, because a crash-free
-  marker with `tool_calls=0` passes the `error=None` check even though the driver never issued a
-  tool call, so a driver that stopped sending tools would read as a healthy run. The scripted
-  router sends `set_research_plan` then `conclude`, so `tool_calls` is at least 2 here, and the
-  `(?<!dup_)` in the regex keeps the match off the sibling `dup_tool_calls=` field.
-- `GAP_FILL_V1_TRIAGE listed=1 kept=1` plus the resolved `### Gap 1` section in the research
-  bundle: this drives real analyzer JSON through `_parse_gap_list`, `triage_gaps` and the resolver.
-  A v1 failure would leave the first-pass bundle publishable but increment the separate
-  `gap_fill_v1_errors` counter, so the `alertable_count == 0` assertion catches it.
-- Provider diagnostics: each required provider reports `ok`, meaning its real formatting code
-  produced non-empty text, and no provider reports `errored`, the direct catch for a swallowed
-  provider-dep break that the orchestrator turns into `status="errored"` instead of re-raising.
-- `FORECASTERS_SURVIVED survived=N/N` with a non-empty `models=`: the survivor count stated
-  positively in the log. Before the marker existed, the only line naming a survivor count was on
-  the failure path and fired only below `MIN_FORECASTERS_TO_PUBLISH`, which is 1, so a 1-of-3
-  publish exited zero and read identically to a healthy 3-of-3, and the count reached only the
-  published Metaculus comment, never stdout, so an operator reading a run log had to count
-  `EXTRACTION_RUNG` lines and dedupe model slugs to infer it. `models=` must name the survivors so
-  a reader can diff them against `FORECASTER_DROPS` without cross-referencing the comment.
+The offline test exercises the forecast pipeline and the agentic tool-call path with mocked
+network boundaries. It checks provider diagnostics, forecast extraction and loop telemetry.
+The network-egress fixture in `tests/conftest.py` blocks non-loopback connections.
 
 ## The shared fetch ladder
 
@@ -842,7 +784,9 @@ route, verdict, query, disclosure, link collection and character cap. An incompa
 declines the entry and fetches normally. A direct read that the current caller rejects or judges
 too thin enters that caller's ordinary escalation without repeating the direct request. Cached
 rendered, derived-feed and Wayback reads are terminal products of their acquisition routes, while
-the paid `url_context` model answer is never cached. Errors, empty reads and throttle interstitials
+the paid `url_context` model answer is never cached. A Wayback read keeps its capture date, and every
+tool that rebuilds text from it (a sheet, a member, a document digest, an image view) opens with the
+same archived-copy line as the first read. Errors, empty reads and throttle interstitials
 are also excluded so retries remain real requests. Redirects are indexed by both the requested and
 final URL.
 
@@ -871,13 +815,15 @@ There are three gap-fill presets rather than one, because the loop runs the ladd
 acquisition ladder (25 s, and no archive rung: it sits in front of the paid reader and an archived
 copy is not what a document read was asked for), and `GAP_FILL_DIRECT_POLICY` is one direct fetch
 with no rungs at all, for the robots.txt pre-check, whose whole point is the body a floor or a rung
-would replace. The three differ only in `total_wall_s` and `rungs_enabled`.
+would replace. The three differ only in `total_wall_s`, the two download limits and `rungs_enabled`.
 
 | Knob | Resolution-source preset | Gap-fill preset |
 |---|---|---|
 | `verdict` | `RESOLUTION_SOURCE_VERDICT`: both content floors, the header decides the branch | `GAP_FILL_VERDICT`: any non-empty extraction is content, the bytes decide the branch |
 | `rungs_enabled` | all five escalation rungs | `impersonate` / `rendered` / `wayback` for `fetch`, minus `wayback` for the document ladder |
 | `total_wall_s`, `rung_wall_margin_s` | 45 s less a 2 s margin, the provider's own wall | 90 s for the `fetch` tool, 25 s for the document ladder, no margin |
+| `download_timeout_s` | one plain request's timeout | 60 s for the `fetch` tool, so a bulk file can finish; one plain request's timeout for the document ladder |
+| `download_max_bytes` | 64 MiB | 512 MiB for the `fetch` tool; 64 MiB for the document ladder |
 | `per_url_max_chars` | 6,000 per URL, applied at presentation | None: the loop windows a page at presentation instead |
 | `wayback_max_age_days` | 30 days, past which a capture is withheld | None: the capture date is surfaced and the driver judges |
 | `wayback_extra_trigger_statuses` | empty | `unsupported_type`: the loop also substitutes for a body it could not read at all |
@@ -908,7 +854,8 @@ Which BRANCH a body takes. The fetcher routes on the Content-Type header, with t
 inside the fallback document branch, so a body labelled `text/html` is read as HTML whatever its
 bytes say. The driver routes on the bytes first, because a mislabeled document is common on the
 hosts it reaches: PDF magic or a declared PDF goes to the document branch, while image magic or a
-declared image is retained for gap-fill's local image viewer and is not read as text. Image
+declared image is retained for gap-fill's local image viewer. Resolution-source images use the same
+normalizer and the page digest extractor to describe the pixels for the resolution question. Image
 `fetch(image_url)` and `read_document(image_url, ask)` immediately deliver pixels through the same
 local viewer path as `view_image`; none returns navigation instructions or uses the paid
 document-reader fallback. An `<html` substring anywhere in the body routes to HTML even under an
@@ -973,9 +920,11 @@ refuses the source rather than returning a partial extraction. A local parser re
 in gap-fill: it does not invoke the paid `read_document` reader. Unsupported archive members are
 listed in the inventory and left unread.
 
-The classifier also extracts a small inventory of likely useful HTML image URLs from `<figure>`
-captions and descriptive `alt` text. Those leads carry untrusted page metadata only, not pixels or
-evidence; a `fetch` result labels them “pixels not read.” `view_image(url, crop=None)` fetches the
+The classifier also extracts up to eight likely useful HTML image URLs, ranked by figure captions,
+descriptive `alt` text, then large unlabelled images with informative filenames. Responsive `srcset`
+widths and declared image dimensions are page metadata only; the scanner never fetches an image to
+measure it. Those leads carry untrusted page metadata only, not pixels or evidence; a `fetch` result
+labels them “pixels not read.” `view_image(url, crop=None)` fetches the
 selected image through the shared transport, then normalizes supported static PNG, JPEG, WebP,
 BMP, or GIF bytes to a metadata-free PNG. Direct `fetch(image_url)` and
 `read_document(image_url, ask)` calls deliver pixels immediately through that same view path; they
@@ -990,10 +939,9 @@ including crops; duplicate pixels reuse an ID and do not consume another slot.
 Image bytes stay outside the transcript. After each batch of tool replies, the loop appends
 byte-free image references; the next ordinary request to the same driver materializes those
 references as image input. The pixels therefore add input tokens to that driver request without a
-separate image-reader call. An image finding must name an image ID delivered on a previous model
-turn, its registered source or final URL, and the driver's visual observation. Delivery provenance
-proves which pixels were shown; it does not verify the interpretation. Visual findings label
-numeric readings as transcribed or estimated. Normalized PNGs are written as content-addressed
+separate image-reader call. The other forecasters receive the same images in order alongside
+the visible research transcript. The researcher can also view locally generated plots.
+Normalized PNGs are written as content-addressed
 `research_outputs/media/<sha256>.png` sidecars. The byte-free `images` manifest has one entry per
 PNG hash with an `asset_path`, representative metadata, exact-deduplicated source/crop observations,
 and separate unions of image URLs and parent-page URLs. Both research harvest paths verify and copy
@@ -1018,6 +966,11 @@ card) and blocks the navigation-tree chrome, at the cost of one extra pass on th
 the metric. What it gives up: prose-shaped boilerplate (a cookie-consent wall, a glossary) passes
 any line-shape metric, and kasa.go.kr's news ticker is withheld with its menu. An extraction under
 the chrome floor skips the metric, because precision only ever shortens.
+
+Before extraction, `_strip_consent_widgets` removes subtrees whose DOM identifiers name a known
+consent manager or an explicit consent/banner/preferences container. It does not remove text because
+it mentions cookies, so authored articles about cookie use stay available. Consent controls with
+unrecognized identifiers may still need an explicit identifier added after a captured-page replay.
 
 The precision pass is the one skippable part, and it declines under
 `RESOLUTION_SOURCE_PRECISION_RETRY_MIN_BUDGET_S` of remaining wall. Nothing else budgets this work:
@@ -1186,9 +1139,9 @@ sequential archive fetches inside a wall that discards work already done when it
 `browser_escalation_gate` is the `Semaphore(1)` that serializes one question's
 derived-feed-then-browser escalations on a host; why it is held across the pair is under "Why the
 rungs sit in this order" above. It is per question rather than loop-wide on purpose: the
-cross-question shape still serializes on the loop-wide host gate exactly as before, and a loop-wide
-gate here would be one more unbounded process-global acquire in front of a wall that discards
-finished work (`FUTURE.md` item 5, the operator's call).
+cited-source provider's questions still serialize on its loop-wide host gate, the research loop's may
+run two browsers on one host at once, and a loop-wide gate here would be one more unbounded
+process-global acquire in front of a wall that discards finished work (backlog task-14 "The 45 s resolution-source wall discards pages that already succeeded", the operator's call).
 
 Two module-level tables in `context.py` are derived from each other rather than spelled twice.
 `_RUNG_WALL_SKIP_PHRASE` maps each route to the human phrase its wall-budget skip logs, so the one
@@ -1203,47 +1156,13 @@ unchanged.
 
 ## Import conventions
 
-Imports go at module top, and `forecaster.py` has none inside functions. A
-function-scoped import needs one of exactly three real justifications, and its
-`# noqa: PLC0415` comment must name which:
+Use module-level imports throughout the package, scripts and tests. Import the module
+and look up its attributes at call time when a test patches the source. For example,
+use `constants.FETCH_GET_RETRIES` when the caller should see a changed retry limit.
 
-1. **Genuinely optional dependency**: matplotlib behind an `ImportError` guard
-   (`research/timeseries_anchor.py`, `calibration/fit_platt_cli.py`). matplotlib is in
-   the dev group and prod installs `uv sync --no-dev`, so it is the one package that is
-   genuinely absent at runtime, and the `DEP004` entry in `pyproject.toml` is where that
-   exemption is declared to deptry. `rapidfuzz`, `yfinance` and `asknews` are all declared
-   runtime dependencies, so a function-scoped import never protected against their
-   absence.
-2. **Late binding for a patch surface**: a test patches the name on its SOURCE module
-   and the consumer must resolve it at call time. Hoisting a `from x import y` here binds
-   the unpatched object at import time and silently defeats the test; this repo has
-   shipped that bug. Live cases: `numeric.pipeline.sanitize_percentiles` from
-   `ablation/run_stacker.py`; `numeric.pchip_cdf.*` from `numeric/pchip_processing.py` and
-   `scripts/score_ghosts.py`; `asknews_sdk.AsyncAskNewsSDK` and
-   `constants.NATIVE_SEARCH_WALL_TIMEOUT` from `research/providers.py`;
-   `constants.FETCH_GET_RETRIES` from `fetch_hardening.py`;
-   `fallback_openrouter.build_llm_with_openrouter_fallback` from `research/targeted.py`;
-   and `ablation/forecasters.py`'s deliberate self-import (tests rebind
-   `run_forecasters_for_question` on the module).
-3. **A real circular import**: verify it by hoisting and importing, do not assume.
-   Prefer fixing the module layout over keeping the lazy import.
-
-Cold start is not a justification on its own. `import metaculus_bot.forecaster` costs
-about 4.2 s, nearly all of it `forecasting_tools` and `litellm`; the four hoists done in
-2026-08 added about 124 ms (2.7%), of which 105 ms is yfinance arriving via
-`timeseries_anchor` → `ts_fetch`. matplotlib does not come along, because
-`timeseries_anchor` imports `ts_chart` inside its own render guard. Re-measure with
-`python -X importtime` if you add a top-level import that pulls scipy-, matplotlib- or
-browser-weight machinery onto this path; the bar for a lazy import is a couple of hundred
-milliseconds, not ten.
-
-"The formatter would strip it" is also not a justification. Ruff only strips an import
-with no usage, so add the import and its usage in the SAME edit and it survives.
-
-Whichever applies, keep the `# noqa: PLC0415` and state the reason inline. Never add a
-`# noqa` or a `HARNESS-SCAN-EXEMPT` marker to silence a linter or the smell scanner without one
-of these three justifications. Deleting a marker by fixing the import it excused is always
-welcome.
+If hoisting an import demonstrates a cycle, first move the shared definitions or import
+the module instead of a name. Only an unavoidable cycle justifies a local import.
+Explain the cycle beside the `# noqa: PLC0415` exemption.
 
 ## Where the pieces live
 
@@ -1266,9 +1185,11 @@ welcome.
 | Resolution-source fetcher: its adapter over that ladder | `research/resolution_source.py` (URL selection, the Datawrapper second phase, the provider factory, the telemetry emitter and the rung counts) |
 | Resolution-source text and section budgets | `research/resolution_presentation.py` |
 | Datawrapper response classification, freshness and dataset ordering | `research/resolution_datawrapper.py`; requests and question budgets remain in `research/resolution_source.py` |
-| Gap-fill v1 / v2 | `research/targeted.py`, `research/agentic/` |
+| Agentic research | `research/agentic/` |
 | Forecaster runners | `metaculus_bot/forecaster_runners.py` |
 | Value extraction | `metaculus_bot/value_extraction.py` |
+| Loss-attribution calculations | `metaculus_bot/performance_analysis/loss_attribution.py` |
+| Loss-attribution Markdown and JSON rendering | `metaculus_bot/performance_analysis/loss_attribution_report.py` |
 | Numeric CDF | `metaculus_bot/numeric/` |
 | Date question as a numeric question on the epoch-seconds axis | `metaculus_bot/numeric/date_axis.py` (`EpochDateQuestion`, `as_epoch_question`, `numeric_view`, `parse_forecast_date`, `format_epoch`, `question_json`) |
 | Per-bin PMF elicitation on the small Mantic grids | `metaculus_bot/numeric/config.py` (`elicit_per_bin`, `PMF_ELICITATION_MAX_BINS`, `PMF_ELICITATION_PLATFORMS`), `numeric/pmf_grid.py` (bin labels), `numeric/pmf_cdf.py` (PMF to CDF) |
@@ -1277,6 +1198,8 @@ welcome.
 | Model roster (source of truth) | `metaculus_bot/llm_configs.py` |
 | Prompts | `metaculus_bot/prompts.py` |
 | Constants / thresholds / env flags | `metaculus_bot/constants.py` |
+| Offline backtests and the live research protocol bench (one CLI, `make backtest`; bench code is not imported by the live pipeline) | `metaculus_bot/backtest/`: `cli.py` (subcommands `manifest`, `plan`, `run`, `live-manifest`, `live-plan`, `live-run`, `refresh-resolutions`, `report`, `analyze`, `convert-legacy`), `live/` (briefing, isolated sessions, paired runner, estimate, resolution refresh, report, traces and the rigor protocol used by the research bench), `manifest.py` (frozen question set and archived research), `experiment.py` (`Arm`, `Experiment`, `LiveExperiment`), `experiments/` (production and replay experiments), `runner.py` (replay rounds in dependency order and resume), `estimate.py` (replay pre-flight cost), `spend.py` (`InvocationBudget`), `model_call.py` and `batch_call.py` (sync and Batch API calls), `run_dir.py` (`calls.jsonl`, `run.json`, the run lock), `reply_scoring.py`, `ensemble.py`, `report.py`, `analysis/` (offline member and ensemble analysis and viewer), `legacy.py` (conversion of old bench run directories) |
+| Offline trace review (index builder and Streamlit app; never imported by the live pipeline) | `metaculus_bot/trace_review/` (`build.py`, `sources.py`, `views.py`); see [trace_review.md](trace_review.md) |
 
 ## Related docs
 
@@ -1287,6 +1210,7 @@ welcome.
 - [agentic_gap_fill.md](agentic_gap_fill.md): the v2 agentic research loop.
 - [roster_history.md](roster_history.md): the ensemble roster, its history, dormant paths.
 - [performance_analysis.md](performance_analysis.md): residual-analysis conventions.
+- [trace_review.md](trace_review.md): the offline index and app for reading resolved forecasts.
 - [operations.md](operations.md): running the bot, workflows, cost discipline, credits.
 
 ## A note on cost

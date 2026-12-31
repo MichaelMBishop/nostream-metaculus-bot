@@ -55,6 +55,11 @@ import openai
 
 logger: logging.Logger = logging.getLogger(__name__)
 
+
+class ContinuationStepExhaustedError(ValueError):
+    """Continuation reached its tool-step limit without a forecast."""
+
+
 # Fast versions of these are transient connection/server blips worth a cheap
 # retry. RateLimitError is deliberately excluded — it's handled upstream by
 # FallbackOpenRouterLlm's key-swap and AskNews's own backoff. asyncio.TimeoutError
@@ -73,11 +78,10 @@ TRANSIENT_RETRY_EXCEPTIONS: tuple[type[BaseException], ...] = (
 # same call cannot fix a bad key, malformed request, missing model, denied
 # permission, unprocessable payload, content-policy block, or over-long context.
 # ContentPolicyViolationError / ContextWindowExceededError subclass BadRequestError
-# but are listed explicitly for clarity. Everything else (empty-model-response,
-# generic parser hiccup, transient blips, asyncio.TimeoutError-by-type) is
-# broadly retryable — but the ``TRANSIENT_RETRY_MAX_ELAPSED_S`` gate still blocks
-# slow failures.
+# but are listed explicitly for clarity. Other failures stay broadly retryable
+# except terminal continuation step exhaustion; the elapsed gate blocks slow failures.
 PERMANENT_NO_RETRY_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    ContinuationStepExhaustedError,
     litellm.exceptions.AuthenticationError,
     litellm.exceptions.BadRequestError,
     litellm.exceptions.NotFoundError,
@@ -95,9 +99,8 @@ PERMANENT_NO_RETRY_EXCEPTIONS: tuple[type[BaseException], ...] = (
 # NOTE: RuntimeError is deliberately NOT here — forecasting-tools raises
 # ``RuntimeError`` on an empty model response (general_llm.py: "LLM answer is an
 # empty string ... will probably result in a retry"), which is the single most
-# valuable in-invoke retry case. ValueError / AssertionError are left retryable too
-# (ambiguous: a parse/validation hiccup is as likely as a bug, and the empty-string
-# path's sibling asserts use AssertionError).
+# valuable in-invoke retry case. ValueError / AssertionError remain broadly retryable
+# for parse and validation hiccups; terminal continuation exhaustion has its own type.
 PYTHON_BUG_NO_RETRY_EXCEPTIONS: tuple[type[BaseException], ...] = (
     TypeError,
     AttributeError,
@@ -269,6 +272,31 @@ def is_broadly_retryable(exc: BaseException) -> bool:
     return not isinstance(exc, PERMANENT_NO_RETRY_EXCEPTIONS + PYTHON_BUG_NO_RETRY_EXCEPTIONS)
 
 
+# httpx's two wordings for a connection the server closed before the reply was complete.
+_DROPPED_CONNECTION_MARKERS: tuple[str, ...] = (
+    "server disconnected without sending a response",
+    "peer closed connection without sending complete message body",
+)
+
+
+async def _resend_once_if_disconnected[T](make_awaitable: Callable[[], Awaitable[T]], label: str) -> T:
+    """Send the call again, once, when the server hung up on it.
+
+    litellm 1.103 did this itself; 1.114's ``AsyncHTTPHandler.post`` re-sends only when it could
+    not connect at all. It has to sit inside the caller's wall clock, as litellm's own
+    re-send did: a hang-up can arrive minutes in, where the elapsed gate rightly refuses a
+    fresh attempt with a fresh budget.
+    """
+    try:
+        return await make_awaitable()
+    except litellm.exceptions.APIConnectionError as exc:
+        message = str(exc).lower()
+        if not any(marker in message for marker in _DROPPED_CONNECTION_MARKERS):
+            raise
+        logger.warning(f"{label}: server dropped the connection, re-sending once within the same attempt: {exc}")
+    return await make_awaitable()
+
+
 async def invoke_with_transient_retry[T](
     make_awaitable: Callable[[], Awaitable[T]],
     *,
@@ -281,7 +309,8 @@ async def invoke_with_transient_retry[T](
     """Invoke an async LLM call with an elapsed-gated retry + wall cap.
 
     Each attempt wraps ``make_awaitable()`` in ``asyncio.wait_for(..., wall_timeout)``
-    so the call is always bounded. On failure, the attempt is retried (predicate
+    so the call is always bounded; a dropped connection is re-sent once inside that same
+    bound (``_resend_once_if_disconnected``). On failure, the attempt is retried (predicate
     permitting, and if it is not the last attempt) in one of two ways: a *fast*
     failure (own duration under ``max_elapsed_s``) runs the full backoff ladder; a
     *slow zero-output* failure (``is_zero_output_failure``) is re-rolled exactly ONCE
@@ -324,8 +353,8 @@ async def invoke_with_transient_retry[T](
         # classify retry-vs-propagate, and every path either re-raises or loops
         # (never swallows) — not a silent failure.
         try:
-            return await asyncio.wait_for(make_awaitable(), timeout=wall_timeout)
-        except Exception as exc:  # HARNESS-SCAN-EXEMPT-broad-except
+            return await asyncio.wait_for(_resend_once_if_disconnected(make_awaitable, label), timeout=wall_timeout)
+        except Exception as exc:  # HARNESS-SCAN-EXEMPT-broad-except: retry policy classifies every provider failure
             elapsed = time.monotonic() - start
             is_last = attempt == total_attempts - 1
             retryable = should_retry(exc)

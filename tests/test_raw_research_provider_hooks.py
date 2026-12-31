@@ -20,7 +20,6 @@ from metaculus_bot.research.gemini_search import gemini_search_provider
 from metaculus_bot.research.prediction_market import prediction_market_provider
 from metaculus_bot.research.providers import _asknews_provider, native_search_provider
 from metaculus_bot.research.resolution_source import FetchResult, resolution_source_provider
-from metaculus_bot.research.targeted import run_gap_fill_pass
 
 
 def _make_q(text: str = "Will X happen?", qid: int = 555) -> MagicMock:
@@ -78,7 +77,7 @@ async def test_asknews_emits_raw_records_for_both_phases(monkeypatch: pytest.Mon
 @pytest.mark.asyncio
 async def test_native_search_emits_raw_completion() -> None:
     class MockLlm:
-        def __init__(self, **kwargs):  # type: ignore[no-untyped-def]
+        def __init__(self, **kwargs):
             self.model = "mock"
 
         async def invoke(self, _prompt: str) -> str:
@@ -158,32 +157,3 @@ async def test_resolution_source_emits_raw_fetch_results(monkeypatch: pytest.Mon
     assert rec.call_args.kwargs["provider"] == "resolution_source"
     assert rec.call_args.kwargs["qid"] == 555
     assert rec.call_args.kwargs["payload"] is results
-
-
-@pytest.mark.asyncio
-async def test_gap_fill_emits_gaps_and_results() -> None:
-    gaps = [
-        {
-            "gap": "what is X",
-            "search_query": "X",
-            "why_matters": "because",
-            "answerable_now": True,
-            "already_in_first_pass": False,
-            "same_need_as": None,
-        }
-    ]
-
-    with (
-        patch("metaculus_bot.research.targeted._run_analyzer", AsyncMock(return_value=gaps)),
-        patch("metaculus_bot.research.targeted._resolve_single_gap", AsyncMock(return_value="answer to X")),
-        patch("metaculus_bot.research.targeted.record_raw_research") as rec,
-    ):
-        await run_gap_fill_pass(_make_q(), "first-pass research")
-
-    rec.assert_called_once()
-    assert rec.call_args.kwargs["provider"] == "gap_fill"
-    assert rec.call_args.kwargs["qid"] == 555
-    payload = rec.call_args.kwargs["payload"]
-    assert payload["gaps"] == gaps
-    assert payload["results"] == ["answer to X"]
-    assert payload["dropped"] == []

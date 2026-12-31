@@ -33,6 +33,8 @@ import aiohttp.abc
 import aiohttp.resolver
 import certifi
 
+from metaculus_bot.constants import WIKIMEDIA_USER_AGENT
+
 logger = logging.getLogger(__name__)
 
 # Sentinel used only as default for AddressFamily; referenced in FilteringResolver.resolve.
@@ -138,6 +140,34 @@ BROWSER_HEADERS: dict[str, str] = {
     "Accept-Encoding": "gzip, deflate",
 }
 
+_WIKIMEDIA_DOMAINS: tuple[str, ...] = (
+    "wikipedia.org",
+    "wikimedia.org",
+    "wikidata.org",
+    "wiktionary.org",
+    "wikiquote.org",
+    "wikisource.org",
+    "wikibooks.org",
+    "wikinews.org",
+    "wikiversity.org",
+    "wikivoyage.org",
+    "mediawiki.org",
+)
+
+
+def is_wikimedia_host(host: str) -> bool:
+    """Whether ``host`` is a Wikimedia domain or one of its subdomains."""
+    normalized_host = host.lower().rstrip(".")
+    return any(normalized_host == domain or normalized_host.endswith(f".{domain}") for domain in _WIKIMEDIA_DOMAINS)
+
+
+def headers_for_host(host: str) -> dict[str, str]:
+    """Return the measured browser headers, with Wikimedia's compliant identity where required."""
+    headers = dict(BROWSER_HEADERS)
+    if is_wikimedia_host(host):
+        headers["User-Agent"] = f"{WIKIMEDIA_USER_AGENT}/{aiohttp.__version__}"
+    return headers
+
 
 def build_session(
     *,
@@ -210,8 +240,8 @@ def build_session(
 # The tradeoff, priced after the fact: sharing the map serializes same-host requests ACROSS
 # the concurrent questions, inside a per-question wall that was not raised and that discards
 # pages which already fetched when it fires — so a question that loses the queue can lose its
-# whole section rather than one page. The acquire wait is deliberately unbounded; FUTURE.md
-# item 5 holds both remedies (partial harvest, or a budget-bounded wait) as operator calls.
+# whole section rather than one page. The acquire wait is deliberately unbounded; backlog task-14 "The 45 s resolution-source wall discards pages that already succeeded"
+# holds both remedies (partial harvest, or a budget-bounded wait) as operator calls.
 _HOST_SEMAPHORES: dict[str, asyncio.Semaphore] = {}
 _HOST_SEMAPHORE_LOOP: asyncio.AbstractEventLoop | None = None
 
@@ -281,18 +311,19 @@ def reset_pdf_parse_semaphore() -> None:
 
 
 def semaphore_for_host(url: str, sems: dict[str, asyncio.Semaphore]) -> asyncio.Semaphore:
-    """Get-or-create the ``Semaphore(1)`` gating requests to ``url``'s netloc.
+    """Get-or-create the semaphore gating requests to ``url``'s netloc.
 
     Takes the map explicitly so both callers keep their own scope: Tier-1 passes
     :func:`host_semaphores` (shared across concurrent questions) and the gap-fill v2
-    loop passes its own module global.
+    loop passes its own module global. A plain map admits one request at a time; the
+    loop's map builds its own semaphores, which admit ``GAP_FILL_V2_REQUESTS_PER_HOST``.
     """
     host = urlparse(url).netloc
-    sem = sems.get(host)
-    if sem is None:
-        sem = asyncio.Semaphore(1)
-        sems[host] = sem
-    return sem
+    try:
+        return sems[host]
+    except KeyError:
+        sems[host] = asyncio.Semaphore(1)
+        return sems[host]
 
 
 _READ_CHUNK_BYTES = 65536

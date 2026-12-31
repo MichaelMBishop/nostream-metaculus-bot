@@ -40,6 +40,34 @@ FALL_CONFIG_MERGED_AT = datetime(2026, 9, 5, 1, 59, 24, tzinfo=UTC)
 IMPERSONATE_RUNG_MERGED_AT = datetime(2026, 9, 5, 15, 31, 40, tzinfo=UTC)
 # 660fd35, PR #68: the fall tournament target, pooled into the fall_config bucket.
 FALL_TARGET_MERGED_AT = datetime(2026, 9, 7, 5, 52, 20, tzinfo=UTC)
+# Fall roster and research-role merges: labelled as fine sub-eras, pooled into triple_fall_config for reads.
+# 021e059: gpt-5.6-sol -> gpt-6-sol (xhigh), claude-opus-4.8 -> claude-opus-5.5 (first real xhigh).
+FALL_GPT6_OPUS55_MERGED_AT = datetime(2026, 9, 24, 20, 50, 53, tzinfo=UTC)
+# 6489289, PR #73: gpt-6-sol -> gpt-6.1-sol in every Sol role.
+FALL_GPT61_SOL_MERGED_AT = datetime(2026, 9, 29, 21, 36, 57, tzinfo=UTC)
+# 28e82b6, PR #77: gemini-3.1-pro-preview -> gemini-4-argon, plus delivered-evidence research publication.
+FALL_GEMINI4_ARGON_MERGED_AT = datetime(2026, 10, 14, 15, 14, 9, tzinfo=UTC)
+# 2c45ed7, PR #79: gap resolver, gap-fill driver and AskNews summarizer -> gpt-6.1-terra; AskNews-only primary.
+FALL_TERRA_RESEARCH_MERGED_AT = datetime(2026, 10, 28, 20, 3, 31, tzinfo=UTC)
+# e5b3b52, PR #82: grounded search and the native url_context reader, gemini-3.8-flash -> gemini-4-hydrogen.
+FALL_GEMINI4_HYDROGEN_MERGED_AT = datetime(2026, 11, 13, 12, 43, 2, tzinfo=UTC)
+# fdc1483, PR #83: the Google forecaster, gemini-4-argon (default effort) -> gemini-4-carbon at effort high.
+FALL_GEMINI4_CARBON_MERGED_AT = datetime(2026, 11, 13, 14, 36, 58, tzinfo=UTC)
+# 79c1d7a, PR #85: the Google forecaster back to gemini-4-argon (default effort) after Carbon missed the soft deadline.
+FALL_GEMINI4_ARGON_RETURN_MERGED_AT = datetime(2026, 11, 14, 8, 11, 0, tzinfo=UTC)
+# b87365b, PR #80: the labelled market metadata cell and the count-process prompt rule.
+FALL_MARKET_METADATA_MERGED_AT = datetime(2026, 11, 6, 1, 53, 38, tzinfo=UTC)
+# 87590c8, PR #87: four forecasters (Fable 5.2 added), stated open-bound tails, the 2% Metaculus tail floor.
+FALL_FOUR_MEMBER_MERGED_AT = datetime(2026, 11, 25, 6, 47, 15, tzinfo=UTC)
+# 2f50b5b, PR #89: the Opus research loop as a published member, Astra and Sol, mean aggregation for every type.
+AGENT_FORECASTER_MERGED_AT = datetime(2026, 12, 6, 1, 56, 19, tzinfo=UTC)
+ASTRA_63_MERGED_AT = datetime(2026, 12, 12, 5, 27, 51, tzinfo=UTC)
+# 4538131, PR #98: Gemini research on gemini-helium, the research brief without the template, peer-transcript redaction.
+FALL_HELIUM_RESEARCH_BRIEF_MERGED_AT = datetime(2026, 12, 20, 5, 53, 0, tzinfo=UTC)
+# e445b6a: Opus 5.5 -> 5.6. Also covers 9dcc5ea, PR #103 (the simpler research harness), merged 3.5 hours later.
+OPUS56_SIMPLER_RESEARCH_MERGED_AT = datetime(2026, 12, 21, 20, 48, 55, tzinfo=UTC)
+# 228c1c2, PR #109: research downloads up to 512 MiB. Also covers PR #110 (two reads per site) and PR #111 (pypdf 7), merged minutes later.
+LARGER_RESEARCH_READS_MERGED_AT = datetime(2026, 12, 27, 2, 47, 59, tzinfo=UTC)
 
 # 9f1175c (grid-scaled max-step for discrete CDF resampling) rode b4e9df0: one instant, two gates.
 GRID_SCALED_MAX_STEP_MERGED_AT = B4E9DF0_MERGED_AT
@@ -56,17 +84,32 @@ BOUNDARIES_UTC: dict[str, str] = {
     "fall_config_8d5a082": FALL_CONFIG_MERGED_AT.isoformat(),
     "impersonate_rung_a9cbe03_inside_fall_config": IMPERSONATE_RUNG_MERGED_AT.isoformat(),
     "fall_target_660fd35_inside_fall_config": FALL_TARGET_MERGED_AT.isoformat(),
+    "fall_gpt6_opus55_021e059": FALL_GPT6_OPUS55_MERGED_AT.isoformat(),
+    "fall_gpt61_sol_6489289": FALL_GPT61_SOL_MERGED_AT.isoformat(),
+    "fall_gemini4_argon_28e82b6": FALL_GEMINI4_ARGON_MERGED_AT.isoformat(),
+    "fall_terra_research_2c45ed7": FALL_TERRA_RESEARCH_MERGED_AT.isoformat(),
+    "fall_market_metadata_b87365b": FALL_MARKET_METADATA_MERGED_AT.isoformat(),
+    "fall_gemini4_hydrogen_e5b3b52": FALL_GEMINI4_HYDROGEN_MERGED_AT.isoformat(),
+    "fall_gemini4_carbon_fdc1483": FALL_GEMINI4_CARBON_MERGED_AT.isoformat(),
+    "fall_gemini4_argon_return_79c1d7a": FALL_GEMINI4_ARGON_RETURN_MERGED_AT.isoformat(),
+    "fall_four_member_87590c8": FALL_FOUR_MEMBER_MERGED_AT.isoformat(),
+    "agent_forecaster_2f50b5b": AGENT_FORECASTER_MERGED_AT.isoformat(),
+    "astra_63_219bb4d": ASTRA_63_MERGED_AT.isoformat(),
+    "fall_helium_research_brief_4538131": FALL_HELIUM_RESEARCH_BRIEF_MERGED_AT.isoformat(),
+    "opus56_simpler_research_e445b6a": OPUS56_SIMPLER_RESEARCH_MERGED_AT.isoformat(),
+    "larger_research_reads_228c1c2": LARGER_RESEARCH_READS_MERGED_AT.isoformat(),
     "linters_eded193_not_a_boundary": LINTERS_MERGED_AT.isoformat(),
 }
 
 SuberaTable = Sequence[tuple[str, datetime]]
 
-# The coarse partition of the triple era; every fall sub-era pools into triple_fall_config.
+# The coarse partition of the triple era; fall sub-eras pool into triple_fall_config, the agent forecaster opens its own.
 TRIPLE_SUBERA_TABLE: SuberaTable = (
     ("triple_pre_market", B4E9DF0_MERGED_AT),
     ("triple_ranked_market", RANKED_MARKET_MERGED_AT),
     ("triple_time_budget", TIME_BUDGET_MERGED_AT),
     ("triple_fall_config", FALL_CONFIG_MERGED_AT),
+    ("triple_agent_forecaster", AGENT_FORECASTER_MERGED_AT),
 )
 # The fine partition, one tag per configuration a resolved question can be compared under.
 FINE_SUBERA_TABLE: SuberaTable = (
@@ -77,7 +120,21 @@ FINE_SUBERA_TABLE: SuberaTable = (
     ("ranked_markets", RANKED_MARKET_MERGED_AT),
     ("time_budget", TIME_BUDGET_MERGED_AT),
     ("fall_config", FALL_CONFIG_MERGED_AT),
-    # A new sub-era is one appended row: ("cost_pass", <merge-to-main committer timestamp>).
+    ("fall_gpt6_opus55", FALL_GPT6_OPUS55_MERGED_AT),
+    ("fall_gpt61_sol", FALL_GPT61_SOL_MERGED_AT),
+    ("fall_gemini4_argon", FALL_GEMINI4_ARGON_MERGED_AT),
+    ("fall_terra_research", FALL_TERRA_RESEARCH_MERGED_AT),
+    ("fall_market_metadata", FALL_MARKET_METADATA_MERGED_AT),
+    ("fall_gemini4_hydrogen", FALL_GEMINI4_HYDROGEN_MERGED_AT),
+    ("fall_gemini4_carbon", FALL_GEMINI4_CARBON_MERGED_AT),
+    ("fall_gemini4_argon_return", FALL_GEMINI4_ARGON_RETURN_MERGED_AT),
+    ("fall_four_member", FALL_FOUR_MEMBER_MERGED_AT),
+    ("agent_forecaster", AGENT_FORECASTER_MERGED_AT),
+    ("astra_63", ASTRA_63_MERGED_AT),
+    ("fall_helium_research_brief", FALL_HELIUM_RESEARCH_BRIEF_MERGED_AT),
+    ("opus56_simpler_research", OPUS56_SIMPLER_RESEARCH_MERGED_AT),
+    ("larger_research_reads", LARGER_RESEARCH_READS_MERGED_AT),
+    # A new sub-era is one appended row: (<name>, <merge-to-main committer timestamp>).
 )
 
 PRE_FLIP = "pre_flip"
@@ -87,7 +144,7 @@ NO_TS = "no_ts"
 ERAS: tuple[str, ...] = (PRE_FLIP, POST_FLIP, TRIPLE_ERA, NO_TS)
 TRIPLE_SUBERAS: tuple[str, ...] = tuple(name for name, _ in TRIPLE_SUBERA_TABLE)
 FINE_SUBERAS: tuple[str, ...] = tuple(name for name, _ in FINE_SUBERA_TABLE)
-# Sub-eras whose questions were forecast at or after the time-budget merge; empty as of 2026-08-26.
+# Sub-eras whose questions were forecast at or after the time-budget merge.
 POST_TIME_BUDGET_FINE: tuple[str, ...] = tuple(
     name for name, opens in FINE_SUBERA_TABLE if opens >= TIME_BUDGET_MERGED_AT
 )

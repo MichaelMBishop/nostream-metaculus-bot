@@ -5,7 +5,8 @@ make a number trustworthy, and the receipts behind each one. It covers the round
 and the `--prior` rescoring diff, what the archives hold and which of their fields are
 historically unreadable, era bucketing and the merge-to-main dating rule, the standing
 exclusion cohorts, the scoring conventions (spot peer, and `spot_peer_delta` for
-counterfactuals), the clip-threshold sweep, per-model forecast recovery, how to read the
+counterfactuals), the clip-threshold sweep, loss attribution, partially pooled type and era estimates,
+per-model forecast recovery, how to read the
 width monitor's era table, the PIT convention for out-of-range resolutions, starved outer
 tails, and question-supply / forfeit accounting.
 
@@ -42,8 +43,8 @@ free**: it hits only the Metaculus API (the tournament's resolved posts, paged o
 list endpoint under `with_cp=true` so each page already carries the token's own
 `my_forecasts` and no per-post GET is issued, plus the bot's own comments, user id
 275109, auth via `METACULUS_TOKEN`), makes no LLM or research calls and publishes
-nothing, so it is **not subject to the repo's cost gate** (unlike `make backtest_*` and
-live runs).
+nothing, so it is **not subject to the repo's cost gate** (unlike `make backtest ARGS="run ..."`
+and live runs).
 
 **`--output` is required for a live pull and saves on the `--cached` path too.** It has no
 default: it used to be `scratch/performance_data.json`, which is gitignored and absent in a
@@ -56,13 +57,20 @@ nothing, and nine rounds carried a `diff_prior.py` to work around it.
 **One page's network blip no longer abandons the sweep.** `_api_get` retries HTTP 429 and the
 transient network failures (`requests.exceptions.Timeout`, which covers read and connect
 timeouts, and `ConnectionError`) out of ONE shared budget of `MAX_RETRIES` attempts, with
-`RETRY_BACKOFF_SECS * attempt` between them. Sharing the budget is what keeps the change safe
-in a path whose overrun costs forecasts: the worst case per page is unchanged from the 429-only
-retry it replaced, `MAX_RETRIES` reads at `REQUEST_TIMEOUT_SECS` plus the backoffs, 105 s at
-the values in `collector.py`. Nothing else is caught, so a genuine failure still crashes with
+`RETRY_BACKOFF_SECS * attempt` between them. The server may request a longer delay with `Retry-After`, and concurrent collectors can add waiting time. Nothing else is caught, so a genuine failure still crashes with
 its own traceback rather than arriving as a slow success, and an exhausted 429 raises an error
 naming the rate limit instead of reporting the whole rate-limited run as one unlucky request.
 A sustained outage still fails the pull; re-running it is free.
+
+**Every request is paced, not only the page loops.** `api_get` waits until
+`MIN_REQUEST_INTERVAL_SECS` (2 s) has passed since the previous local collector request.
+The page loops used to sleep 0.5 s between pages while archived-comment expansion
+(`expand_truncated_comment`) ran back to back with no wait. On 2026-11-19 every expansion drew
+two Cloudflare 429s (`Retry-After: 2`, yet still limited after the 5 s backoff) before the 10 s
+retry succeeded, so a `make sync_all` spent about 15 s per archived comment. A comment listing
+paced at 2 s drew no 429s over 17 pages. The comment backfill now goes through the same
+`api_get` and expands a stub only when its post is about to be written, so a re-run fetches
+nothing it already holds.
 
 **Pass `--prior <previous round's dataset>` on every round pull.** Metaculus
 re-resolves questions IN PLACE without moving any timestamp we store. It edited q44798
@@ -90,7 +98,8 @@ a printed summary. Three details:
 "Residual analysis" implies `make sync_all` first, always (read-only and free). It
 pulls **everything** sync-shaped in one command, and that matters because GHA artifacts
 expire at 90 days, so a single-source pull silently and permanently drops whatever it
-did not fetch. Three archives:
+did not fetch. Three archives, and after them the trace-review index (`docs/trace_review.md`), rebuilt
+from the newest round plus a fresh paced pull:
 
 - **The research archive** (`backtests/research_archive/latest/<qid>.json`):
   per-question post-summarizer research. Precedence rules below.
@@ -100,7 +109,7 @@ did not fetch. Three archives:
   (`NUMERIC_DEGENERATE_DECLARATION`, `NUMERIC_AGGREGATE_GRID_MISMATCH`,
   `SPREAD_UNDEFINED`, `MARKET_RANKING_DEGRADED`, `CDF_MAXSTEP_CLIP`), the 2026-09-01
   bundle's set (`EXTREME_CALL`, `THIN_PUBLISH_FLOOR`, `RESOLUTION_SOURCE_FETCH`,
-  `CREDIT_ROLE_SPEND`, `GEMINI_GROUNDING_DENSITY` (historical; retired 2026-09-22), `GEMINI_UNSUPPORTED_ATTRIBUTION`,
+  `CREDIT_ROLE_SPEND`, `GEMINI_GROUNDING_DENSITY` (historical; retired 2026-09-22), `GEMINI_UNSUPPORTED_ATTRIBUTION` (historical; retired 2026-12-21),
   `FINANCIAL_NOISE_FLAG`, `MARKET_TIER_CAPPED`, `FRED_UNKNOWN_SERIES`), the 2026-09-02
   additions (`AGENTIC_FETCH_THROTTLED`, `MEMBER_FORECAST`), plus `GEMINI_USAGE` (the
   google-genai token and grounded-query accounting for all three Gemini surfaces, which bill
@@ -130,8 +139,7 @@ did not fetch. Three archives:
   `to_thread` workers.
 
 `scripts/research_sync/` holds the launchd job, wired to `sync_all` for the same
-reason. The telemetry archive also feeds `make score_ghosts` (the gap-fill v2
-ghost-vs-published log-score gate, ~0 scoreable until v2-era questions resolve). Dated
+reason. The telemetry archive also feeds `make score_ghosts`, which compares the pre-research dry run with the Opus continuation forecast. Concluding ghost markers are historical and stop at the agent-forecaster merge. Dated
 round outputs land under `scratch/residual_<date>/` (gitignored).
 
 Per-question tracing is a first-class phase, not optional. Operator directive
@@ -177,11 +185,31 @@ groups on the bare `qid`, so a Mantic id and a Metaculus id that meet merge into
 group. The margin today is about 13,700 Mantic posts: open Mantic posts sit in
 the 650s, and the next Metaculus id already in the archive above them is 14333, from the
 evergreen `test_questions` set (`docs/operations.md` "How the mode works" has the
-arithmetic; the revisit is logged in `FUTURE.md`). None of this reaches the residual
-dataset. `collector.py` reads `BASE_URL = "https://www.metaculus.com/api"` with the
-Metaculus bot user id, so a Mantic question cannot become a record, and the Mantic-side
-accounting (forecast, forfeit, miss rate per release hour) lives in
-`make supply_probe_mantic` (`docs/supply_probe.md` "The Mantic mode").
+arithmetic; the revisit is logged in backlog task-26 "Mantic, awaiting live data"). None of this reaches the residual
+round dataset, whose cohorts and keys are Metaculus question ids with no platform. The
+collector can pull a Mantic tournament (see "Mantic records" below), and the trace-review
+index is the one consumer that does; the Mantic-side accounting (forecast, forfeit, miss
+rate per release hour) lives in `make supply_probe_mantic` (`docs/supply_probe.md` "The
+Mantic mode"). The archive join (`research_tags.load_verified_archive_record`) rejects a
+`latest/` record whose `platform` differs from the performance record's, reading an
+absent field as Metaculus on both sides.
+
+### Mantic records
+
+`collector.CollectorPlatform` names a platform's API root, bot account and token variable, and
+`build_performance_dataset(..., platform=MANTIC_PLATFORM)` (CLI: `--platform mantic`) runs the
+same fetchers against `MANTIC_API_BASE_URL` with bot user 81 and `MANTIC_TOKEN`. Three facts
+from free probes on 2026-11-19 shape it. The author comment filter works on Mantic as on
+Metaculus and is public, and Mantic sets `next` on every page, so a listing ends on its empty
+page. Without a token Mantic serves no `my_forecasts` block, so every question reads as one the
+bot never forecast and the pull yields nothing; the public `aggregations` snapshot does carry
+the bot's CDF but no per-user score, and is known to miss a competitor on most questions, so it
+is deliberately not read. Series 2 ranks on spot baseline, not spot peer. Which keys
+`my_forecasts.score_data` carries on a resolved Mantic question has not been observed yet;
+record the first authenticated page as a test fixture when a token is available. A question
+with `multi_resolution: true` (Mantic only, about a fifth of sightings, none resolved yet) is
+skipped with a WARNING, like a date question, until one has resolved and its scoring has
+been read.
 
 Reading rules that follow from this:
 
@@ -195,8 +223,9 @@ Reading rules that follow from this:
 - `latest_timestamp` is the winning record's timestamp, not a freshness signal.
 - `scripts/research_sync/verify_completeness.py` gates the merge stage: a question
   holding an artifact record must be served by one in `latest/`.
-- `make backtest_with_cache` logs the source split it replays, so pre- and
-  post-2026-08-03 cached-backtest numbers are not comparable.
+- A backtest manifest (`metaculus_bot/backtest/manifest.py`) reads the winning record in
+  `latest/` for each question and skips a record marked `is_trimmed`, so it never replays
+  research shortened for a comment.
 
 ### The research record's fields
 
@@ -220,11 +249,9 @@ unambiguous derived lists. Those three arguments default to None so older caller
 the backfill paths, keep working.
 
 **`gap_fill_v2`** carries the agentic loop's trace when the v2 loop ran, and the key is
-written only in that case so records stay compact when the flag is off. It holds four
-keys: `transcript`, `telemetry`, `ghost` (nullable), and, since 2026-09-09, `ghost_v1`,
-the v1 ghost forecast, also nullable. `_stamp_v1_ghost` in
-`metaculus_bot/research/gap_fill_stages.py` writes `ghost_v1`, and writes None when the
-v1 ghost did not run or did not survive its budget.
+written only in that case so records stay compact when the flag is off. It holds
+`transcript`, `delivered_evidence`, `telemetry` and, when images were viewed, `images`.
+Older records also carry `ghost` and `ghost_v1`.
 
 **`provider_diagnostics_block`** is the rendered `## Provider Diagnostics` markdown.
 Since the diagnostics seam landed (2026-07) it is no longer embedded in `research_text`,
@@ -427,8 +454,8 @@ bot published its comment) and return the fields a round's tagging pass writes:
 | Field | Function | Values | Read by |
 |---|---|---|---|
 | `config_era` | `era_of` | `pre_flip`, `post_flip`, `triple_era`, `no_ts` | `era_gap` (its default `ERA_FIELD`), the clip sweep's era windows |
-| `triple_subera` | `triple_subera_of` | `triple_pre_market`, `triple_ranked_market`, `triple_time_budget`, `triple_fall_config` | the coarse pooling, where every fall merge is one bucket |
-| `triple_subera_fine` | `triple_subera_fine_of` | `pre_ft_unfreeze`, `ft_0292`, `july25`, `post_dry_key_fix`, `ranked_markets`, `time_budget`, `fall_config` | `era_gap --era-field triple_subera_fine`, which is how the fall read selects its arms |
+| `triple_subera` | `triple_subera_of` | `triple_pre_market`, `triple_ranked_market`, `triple_time_budget`, `triple_fall_config`, `triple_agent_forecaster` | the coarse pooling, where every fall merge is one bucket and the agent forecaster opens its own |
+| `triple_subera_fine` | `triple_subera_fine_of` | `pre_ft_unfreeze`, `ft_0292`, `july25`, `post_dry_key_fix`, `ranked_markets`, `time_budget`, `fall_config`, `fall_gpt6_opus55`, `fall_gpt61_sol`, `fall_gemini4_argon`, `fall_terra_research`, `fall_market_metadata`, `fall_gemini4_hydrogen`, `fall_gemini4_carbon`, `fall_gemini4_argon_return`, `fall_four_member`, `agent_forecaster`, `astra_63`, `fall_helium_research_brief`, `opus56_simpler_research`, `larger_research_reads` | per-merge labels; the fall season's pooled read selects on the coarse field instead (below) |
 | `ft_unfreeze_side` | `ft_unfreeze_side_of` | `pre_ft_0292`, `ft_0292` | the MC-clamp cuts |
 | `post_linters_merge` | `post_linters_merge_of` | `True` / `False` | provenance only |
 
@@ -437,14 +464,13 @@ contract: a renamed value breaks a standing instrument silently, so add a value 
 re-spelling one. A new sub-era is one appended row in `FINE_SUBERA_TABLE` (and a coarse row
 only if it deserves its own pooled bucket), which is why the three September merges share
 `triple_fall_config`: they landed inside three days, and separable rows would slice a period
-of near-constant config.
+of near-constant config. The agent-forecaster merge (`2f50b5b`, PR #89) does get a coarse row,
+`triple_agent_forecaster`, because it changed the research loop, the roster and the aggregation
+rule at once, so pooling it with the fall roster swaps would mix two pipelines in one arm.
 
-`tests/test_performance_analysis_eras.py` pins each instant against `git log -1 --format=%cI`
-on its merge sha and asserts that sha is on `main`'s first-parent history, so an assertion
-cannot pass by feeding a constant back to itself. It also walks the package and fails on any
-module that redeclares an instant rather than aliasing the object; that scan found a twelfth
-copy the day it was written. Those assertions need the git objects, so CI's test job checks
-out with `fetch-depth: 0` and the tests skip themselves on a shallow clone.
+`tests/test_performance_analysis_eras.py` checks how the tag functions file records around each
+boundary, taking the boundaries as inputs; it does not pin their values, so read a new boundary
+off the first-parent log as described above.
 
 ## The known-pipeline-bug cohort
 
@@ -513,6 +539,12 @@ crowd movement in the 1.5-3h window between our submit and the close rather than
 anything the bot did. Those are that round's numbers, not a repo constant; re-derive
 with `scratch/residual_2026-08-31/dossiers/44798_peer_vs_spot.py`.
 
+The identity is only an approximation for short windows. Metaculus computes `peer_score` as a
+time-average of our forecast against the evolving field over the question's open window
+(`scoring/score_math.py` in the Metaculus repo), so on a Metaculus Cup question, open for weeks
+while the human field keeps updating, it breaks: q45920 (Brazil runoff margin, open 19 days)
+scored spot peer −0.69 and peer −11.56 at coverage 0.998 (2026-11-04 round).
+
 Because the bot submits exactly once and never revises (forecast history length 1 on
 157 of 158), its coverage is mostly a function of how early it submitted. So coverage
 scaling FLATTERS misses and dulls hits: q44872 scored peer −15.0 against spot peer
@@ -526,9 +558,10 @@ scaling FLATTERS misses and dulls hits: q44872 scored peer −15.0 against spot 
   keeps spot-scored and peer-only records in separate sort tiers.
 
 Bot-side scores are a different quantity entirely and are unaffected: Brier and log
-score in `performance_analysis/scoring.py`, `expected_baseline_score` in
-`scoring_patches.py` (a log score against the community prediction, not a platform peer
-score), and `backtest.py`'s own scoring, which never reads platform peer at all.
+score in `performance_analysis/scoring.py`, and the backtest report
+(`metaculus_bot/backtest/report.py`), which converts its own log scores with
+`baseline_to_peer_factor` and, for the single-arm level report, starts from the published
+`spot_peer_score`, never `peer_score`.
 
 ## Price a counterfactual with `spot_peer_delta`, never by hand
 
@@ -569,7 +602,9 @@ uv run python -m metaculus_bot.performance_analysis.era_gap --dataset <round>/pe
 
 Run it twice per round, once with `--strict` (the exclusion cohorts from `cohorts.py` dropped
 from BOTH arms, the count shown in the `excl` column) and once unfiltered, the same pairing the
-clip sweep uses. The dataset is the round's tagged pull: every record carries `config_era`,
+clip sweep uses. Each arm accepts one or more labels from the selected field and pools records
+whose value matches any supplied label; the report joins those labels with `+`. The dataset is the
+round's tagged pull: every record carries `config_era`,
 written by the round's tagging pass off `bot_comment_created_at` against the merge-date era map,
 and the treated and comparison eras are whatever values that field holds. The pass writes only
 the coarse eras there; sub-eras go to their own fields (`triple_subera` holds
@@ -581,6 +616,14 @@ has resolved yet, is a clean non-zero exit rather than a bootstrap over an empty
 message names the arm and lists the values the field does hold, so a mistyped era name is
 diagnosed on the spot, and the same condition raises `EmptyArmError` in the library. Every number
 is spot peer through `platform_scores.spot_peer_score`. The report prints four blocks:
+
+The fall secondary read pools the full summer three-model era with the `triple_subera` field:
+
+```bash
+uv run python -m metaculus_bot.performance_analysis.era_gap --dataset <round>/perf_all_tagged.json \
+    --era-field triple_subera --treated-era triple_fall_config \
+    --comparison-era triple_pre_market triple_ranked_market triple_time_budget --strict
+```
 
 - **Arms.** n, effective n (distinct UTC resolution days), exclusions, unscoreable records
   (no spot peer, submit time or resolve time), spot mean and median, fraction negative, lag
@@ -694,6 +737,173 @@ uv run python -m metaculus_bot.performance_analysis.era_gap --dataset <round>/pe
 Run before the first `fall_config` question resolves (on 2026-09-09 six were forecast and none had
 closed) it exits with `era arm 'fall_config' has no scoreable records; nothing to compare yet` plus
 the field's value counts, and prints no report.
+
+**The fall roster did not stay frozen.** Four merges after the preregistration changed models:
+021e059 (gpt-6-sol and claude-opus-5.5, 2026-09-24), PR #73 (gpt-6.1-sol, 2026-09-29), PR #77
+(gemini-4-argon plus delivered-evidence research publication, 2026-10-14) and PR #79 (Terra
+research roles, 2026-10-28). Each is a labelled fine sub-era, so the fine `fall_config` value now
+covers only the handful of questions forecast between 2026-09-07 and 2026-09-24. The operator
+ruled (2026-11-04) to pool the whole fall season as one arm and break out a roster sub-era only
+when a finding justifies it. The pooled read selects on the coarse field, where
+`triple_ranked_market` spans exactly the fine `ranked_markets` window:
+
+```bash
+uv run python -m metaculus_bot.performance_analysis.era_gap --dataset <round>/perf_all_tagged.json \
+    --era-field triple_subera --treated-era triple_fall_config --comparison-era triple_ranked_market \
+    --strict --clusters <round>/cluster_structure.json
+```
+
+## Partial pooling across type and era
+
+`metaculus_bot.performance_analysis.type_pooling` fits a Bayesian Student-t model to spot-peer scores. The model
+partially pools question-type, selected-era, type-by-era interaction, and UTC resolution-day effects. It estimates
+type-by-era cells with information shared across the dataset, while the day effect accounts for questions resolved
+on the same UTC date. The model also includes the standardized `log(horizon_days)` covariate, where horizon is the
+elapsed time from `bot_comment_created_at` to `metadata.actual_resolve_time`. It complements the standing `era_gap`
+read with a different adjusted estimate and does not replace the preregistered type-adjusted, horizon-matched watch
+row.
+
+Run it on the tagged round dataset with the exclusion cohorts removed:
+
+```bash
+uv run python -m metaculus_bot.performance_analysis.type_pooling \
+    --dataset scratch/residual_2026-11-04/perf_all_tagged.json --era-field config_era --strict \
+    --output /tmp/residual_2026-11-04/type_pooling/config_era
+```
+
+Omit `--strict` to retain the exclusion cohorts. Select a finer era field with `--era-field`; `--eras` can restrict
+the fit to selected labels in that field. The sampler
+controls are `--draws`, `--tune`, `--chains`, and `--seed`. Each output directory contains `type_pooling.md` and
+`type_pooling.json`. The Markdown table reports raw and posterior type-by-era means, 90% and 95% posterior intervals,
+and raw-minus-posterior shrinkage; it also reports within-era type contrasts. These cell estimates are at the mean
+observed log horizon and set the day effect to zero. The JSON includes those summaries, counts, horizon standardizing
+values, sampler diagnostics, and posterior-predictive summaries. Records without a submission timestamp remain in
+the score model, are counted as missing horizon, and receive no horizon adjustment; the report records when the
+horizon term has no variation and is omitted.
+
+Diagnostics include maximum R-hat, minimum bulk and tail effective sample sizes, and the divergence count and draw
+count. Any divergence, a missing R-hat or one above 1.005, or a bulk or tail effective sample size below 1,000 on any
+parameter raises an error before the reports are written (`posterior_summary.MAX_R_HAT`,
+`MIN_EFFECTIVE_SAMPLE_SIZE`, `MAX_DIVERGENCES`; operator ruling 2026-12-02). There is no command-line override: a
+failed gate is a model defect to fix, by removing a term the data do not identify or reparameterizing, before
+reaching for more draws. The `allow_diagnostics_warnings` keyword remains only so unit tests can exercise report
+plumbing on deliberately tiny fits.
+
+## Paired score comparisons
+
+`metaculus_bot.performance_analysis.paired_comparison` provides reusable Bayesian analysis for paired score
+differences. Each row identifies a unit, its event cluster, a group, a replicate, and the score difference. The
+module fits hierarchical Student-t and normal models with partially pooled group, event, and unit offsets; optional
+member labels add member offsets. The headline effect is the type-mix-weighted marginal. By default, each type receives
+its share of distinct questions; callers can provide a positive weight for every type present in the data. The
+intercept remains separately inspectable, while type effects remain conditional means. The event-level Bayesian
+bootstrap uses the same type mix, resampling events and calculating a weighted mean within each type before combining
+types. The module also reports leave-one-event-out shifts,
+influential units, and a sample-size estimate from between-unit and within-unit variance. The module is an offline
+analysis library and is not imported by the live bot's `performance_analysis` package initializer.
+
+Call `prepare_paired_data` to validate and index rows, then use `compare_paired` for the full pair of fits and
+robustness summaries. Use `fit_model` and `summarize_fit` directly when a caller needs one likelihood or a custom
+analysis. The sampler controls, thresholds and diagnostics policy are explicit arguments; failed diagnostics raise
+unless the caller opts to record them as warnings.
+
+The backtest report, `metaculus_bot/backtest/report.py`, calls it (how to run the report is in `docs/operations.md`
+"Backtesting"). For each question and model it averages each arm's scored draws, takes treatment minus reference in
+spot-peer points, and passes those rows to `compare_paired` per model, pooled over models and for the ensemble, with
+`allow_diagnostics_warnings=False` so a failed sampler diagnostic stops the report. The paired rows it fitted are saved
+as `paired_rows.jsonl` beside the report, so a different analysis can start from them.
+
+## Model ability on one scale
+
+`metaculus_bot.performance_analysis.model_ability` puts every LLM that has served as an ensemble member on one
+ability scale, so models from different eras can be compared although they never forecast the same questions. The
+reference design is Epoch's Capabilities Index (github.com/epoch-research/eci-public, MIT): a per-model ability, a
+per-item term that absorbs difficulty, sum-to-zero identification and wide ability priors. The likelihood is our own,
+because the response here is a continuous score per model and question rather than a benchmark accuracy.
+
+`make model_ability` reads `backtests/trace_index/` (build it with `make trace_index`) and writes `ability.csv`,
+`ability_by_type.csv`, `period_deviations.csv`, `spreads.csv`, `pairwise.csv`, `linking.csv` and `summary.json` to
+`scratch/model_ability/` (`ARGS="--spec pooled"` fits the earlier one-ability-per-model specification). It is free
+and offline. One fit takes about two minutes: chains run in parallel, one per CPU device, which the module requests
+from JAX at import (`numpyro.set_host_device_count`), so import it before anything else starts JAX. The review notebook
+is `notebooks/model_ability_review.py` (marimo, not a project dependency:
+`uv run --with marimo marimo edit notebooks/model_ability_review.py`); it compares the two specifications, explains
+the same-model gaps across periods, compares the fit with naive per-model averages, draws the model as a diagram, and exports dark SVG and PNG figures to `scratch/model_ability/figures/`. The
+longer `notebooks/model_ability.py` documents the pooled specification. Both save fits and tables under
+`scratch/model_ability/fits/`, one folder per index build.
+
+**The response is the member's own score, expressed in spot-peer point units.** `own_score` in `members.parquet` is the Metaculus
+baseline log score of the member's declared forecast scored alone (`member_replay.replay_solo_score`), converted to
+spot-peer points using the factor appropriate to each question and option count. It is absolute, so the strength of
+the other bots, which has risen over time, does not enter it. Binary scores are
+recomputed from `prob_on_outcome` with the 2% and 98% clamp, because comment values are post-clamp and the clamp was
+1% and 99% before the widening flip. Numeric scores at the grid's floor (`score_censored`) are kept as observed: the
+floor is what such a forecast earns.
+
+**The model.** `score[q, m] = offset[q] + ability[m, type(q)] + deviation[m, period(q)] + noise`, with normal noise
+whose scale is one value per question type times one multiplier per model. The question offset has a flat prior and
+is integrated out in closed form; a proper prior would let which questions a model saw leak into its ability. The
+ability is `vendor effect + trend(release date) + tier effect + model deviation + model-by-type deviation`. The trend
+is one natural cubic spline in release date shared by all vendors, with knots at Harrell's 5th, 35th, 65th and 95th
+percentiles of the fitted models' dates; the tier effect separates small or fast models (Sonnet, Flash, the fast Grok
+variants) from flagships; dates and tiers live in `constants.MODEL_RELEASES` (receipt in `docs/constants.md`). Each
+deviation (vendor, model, model by type, model by period) is a unit normal times a learned spread with a half-normal
+prior of scale `SPREAD_PRIOR_SD` (5 spot-peer points), non-centered. This scale retains a broad prior on model differences;
+halving or doubling the spread priors shifts the current members' posterior means by at most 0.22 points on the new
+score scale. Periods are the config eras, so a model whose scores drift
+with a pipeline change gets a deviation in that period. Period deviations are not centered within a model, so for a
+model seen in one period some signal is assigned to the period term and excluded from the headline, shrinking its
+ability toward vendor, trend and tier. OpenRouter's free route of a model is fitted as the same model plus a route term coded plus or minus one
+half, so the ability is the average of the routes; for grok-4-fast the route term is aliased with its weeks, since
+the two routes never overlapped. Abilities are centered across the fitted models within each type, and the headline
+averages them with `PRODUCTION_TYPE_MIX` (Metaculus since May 2026: binary 0.497, numeric 0.214, multiple choice
+0.169, discrete 0.12, from backlog task-52). The earlier specification (`Spec.POOLED`) has one ability per model with
+a zero-sum normal prior of sd 20 and no period or type terms. On the 2026-12-03 index, hierarchical minus pooled
+summed held-out log predictive density is +7.13 (SE 6.38) in ten-fold cross-validation over 1,004 questions, and
++25.78 (SE 2.22) on 89 questions submitted from 1 October 2026, using only outcomes resolved before that cutoff for
+training. The review notebook reports the other sensitivity checks.
+The analogous comparison on 157 questions submitted from 1 August is +30.33 (SE 2.79); the two holdouts overlap.
+On that October holdout, linear, quadratic and reduced-knot trends differ from the baseline spline by +0.19, -0.09
+and +0.01 in summed log predictive density, with standard errors 0.25, 0.17 and 0.09 respectively.
+Comparisons across eras still rest on chains of shared questions; `linking_table` reports each pair's direct
+overlap, hops and weakest link, and the preparation step raises if the model graph is disconnected.
+
+**Why the noise scale is not per question.** A per-question scale (with or without a discrimination term tying ability
+gaps to it) was tried in prototypes on 2026-12-03 and rejected. Those prototype fits did not pass the strict sampler
+gate, so their numbers are indicative only. A per-question scale weights calm questions far above surprising ones, so
+it measures advantage on a typical question and forgives confident misses: it turned gemini-3.1-pro-preview's raw
+paired deficit against gpt-5.5 (-8.3 points on 198 shared questions) into a lead of roughly 8 to 13 points. Gaps
+between models did grow with a question's spread, but sublinearly (an exponent near 0.4). Ties at the binary clamp
+also make per-question scales degenerate. The additive model reproduces raw paired means within their bootstrap
+intervals; the notebook's Section 5 shows the comparison.
+
+**What is left out.** The exclusion cohorts in `cohorts.py` (known-bug and degraded-run questions), questions with
+fewer than two fitted members, and models with fewer than `MIN_ROWS_PER_MODEL` rows, which are listed as not
+estimable. `canonical_model_name` merges `claude-4.6-opus` into `claude-opus-4.6`, one OpenRouter model under an old
+(version-first) and a new slug; the notebook refits without the merge as a check. The research record classes
+(artifact, comment backfill, log backfill) do not split member scores, which come from the published comment.
+
+**Checks** (`model_ability_checks.py`, run by the notebooks): held-out scoring with whole questions left out
+(`kfold_by_question`, `held_out_scores`, and PSIS-LOO by question in `loo_by_question`, whose Pareto k exceeds 0.7 on
+about a dozen heavy-tailed questions, so the K-fold numbers are the primary comparison); recovery of known abilities
+simulated from either specification on the real model-by-question pattern; recovery when binary forecasts with per-model sharpness and noise are simulated and
+scored by the real rule, which tests the mean-points estimand on skewed scores; prior and posterior predictive checks
+per model and per type; and refits with `gemini-3.1-pro-preview` split by config era. The normal noise does not
+reproduce the lower tail of each model's scores, which are more often close to their co-members and occasionally much
+further away. In eight hierarchical replications using skewed binary scores, 184 of 200 nominal 90% intervals covered
+their simulated abilities (92%; replication-level coverage ranged from 76% to 100%). The fitted-Gaussian recovery
+covered 195 of 200 (97.5%). Every recovery fit passed the strict sampler gate.
+
+**Reading rules.** The fit treats questions as independent, so related questions about one event can make intervals, pairwise probabilities and held-out standard errors overconfident. The headline is the production-mix average of per-type abilities; in the pooled specification each
+type was instead weighted by its rows over its noise variance (`type_weights`), which gave multiple choice 16% of the
+weight from 13% of the rows on the spot-peer scale. A model id run at another reasoning effort is treated as the same model. The newest
+members' estimates lean on the vendor and trend structure, because none of them shares many questions with older
+models; their narrower intervals come from that structure, not from new links. Two same-model gaps from the pooled
+fit are explained in the review notebook: grok-4-fast's free and paid routes (the OpenAI co-members, not grok, moved
+between the two windows, and the free window's 50 questions held almost no large misses), and
+gemini-3.1-pro-preview between 18 May and 21 July 2026 (near misses just past its outer numeric percentiles took the
+minimum score under that period's narrower numeric tails). The score is a member's forecast scored alone, not its
+contribution to the published aggregate.
 
 ## Building a round's cluster structure
 
@@ -874,10 +1084,6 @@ parameters and nothing in the live pipeline reads them.
   `1 - c`, and are module constants so that a round can widen the grid without touching logic.
   Every candidate must satisfy `0 < c < 0.5` for the clamp to be a clamp, which a module-level assert enforces: at `c >= 0.5` the bounds invert (`lo > hi`) and
   `apply_bounds` collapses every publish to `1 - c`.
-- **`MC_UNSHIPPABLE_NOTE`.** forecasting-tools 0.2.92's `PredictedOptionList` validator clamps
-  every option into [0.01, 0.99] on construction, so an MC floor below `MC_PROB_MIN` is not
-  shippable today whatever this sweep says about it. Those rows are labelled (the `shippable`
-  field) and reported rather than dropped.
 - **`BINARY_CENSOR_ATOL` = 1e-9, `MC_CENSOR_ATOL` = 0.0015.** A record sits AT its in-force
   bound within this tolerance. Binary publishes are a median rounded to 3 dp, so a clamped one
   hits the floor exactly; MC options pass through a renormalisation that leaves 0.0101 or 0.011
@@ -913,6 +1119,116 @@ parameters and nothing in the live pipeline reads them.
   The implied rate of the COUNTED event is the midpoint for a low bin and its complement for a
   high one, because a high bin counts NO resolutions.
 
+## Loss attribution
+
+**The loss-attribution report separates point accounting from diagnostics.** Run it on the tagged round dataset and
+the local telemetry archive:
+
+```bash
+uv run python -m metaculus_bot.performance_analysis.loss_attribution \
+  --cached <round>/perf_all_tagged.json \
+  --exclude-qids known_bug,degraded_run,partial_degraded \
+  --telemetry-archive backtests/telemetry_archive \
+  --out <round>/loss_attribution
+```
+
+The command writes `loss_attribution.md` and `loss_attribution.json`. It repeats every table for `all` and for each
+value of `--era-field` (default `triple_subera`, with records that have no value in their own `(none)` bucket), and
+`triple_fall_config` is always present. Each section counts what it left out, so no record drops silently: an
+accounting table prints its eligible count, the exclusion reasons and the excluded spot-peer total; CORP and MC
+discrimination print excluded outcome records; the ghost section counts join and scoreability statuses by question
+type; and the slices count records without spot peer or, for the research slices, without a research source class.
+Read each section's counts beside its own values rather than carrying one global count across tables.
+
+### Accounting and outcome diagnostics
+
+The **ACCOUNTING** tables show where spot-peer points went on realized outcomes. Binary and multiple-choice bins
+group each question by the probability assigned to the realized answer, then report the count, sum and mean spot peer,
+the share of total negative spot peer, the fraction with negative spot peer, and a resolution-day cluster interval.
+Low probability on the realized outcome usually loses spot peer, though not always, because spot peer is measured
+against the other forecasters; these tables say where points were won and lost but not why, so read them beside the
+outcome-blind confidence tables and never alone. The additional binary `by p_yes` table
+preserves the YES-probability direction, while the numeric and discrete table groups spot-peer results by PIT placement
+and keeps out-of-bound resolutions separate by side and open or closed bound.
+
+The points-lost tables are circular bookkeeping: they group questions by the probability assigned to the outcome
+that happened. The non-circular counterparts are calibration, measured in the reliability tables, and discrimination,
+measured by CORP and the outcome-blind tables. The option-level multiple-choice reliability table asks whether options
+we called unlikely won more often than their assigned probabilities predicted. Each bin reports the observed count,
+the sum of forecast probabilities, and their difference. Its 95% resolution-day cluster bootstrap interval requires at
+least ten questions across five days and at least five expected outcomes both inside and outside the bin. These
+outcome diagnostics do not require a spot-peer score.
+
+The **OUTCOME-BLIND** confidence tables use the published confidence rather than the realized outcome: binary bins
+use `max(p_yes, 1 - p_yes)`, and MC bins use the top-option probability. These tables show the same spot-peer
+accounting quantities across confidence levels and help check whether the accounting pattern comes from a particular
+confidence range. Their bin assignment does not use the outcome, although the spot-peer values in each bin still
+depend on the realized outcome. The CORP decomposition and reliability tables diagnose forecast quality: binary
+forecasts contribute one observation per question, and MC contributes the top option's probability and whether that
+option won, where a tie at the top scores the first tied option in option order, chosen before the outcome is read.
+
+CORP follows Dimitriadis, Gneiting & Jordan (2021, PNAS): isotonic recalibration by the pool-adjacent-violators
+algorithm (PAV), with equal forecast probabilities pooled before fitting, decomposes proper score into miscalibration
+(MCB), discrimination (DSC), and uncertainty (UNC), where score = MCB - DSC + UNC. The report gives Brier and log
+score decompositions, plus reliability bins with observed frequency and a Jeffreys interval. MC's one-observation-per-
+question top-option result is primary because options within one ballot are dependent; the option-pooled line is
+secondary. For binary questions, log miscalibration times 100 is an in-sample upper bound on spot-peer improvement
+per question; it overstates the gain expected out of sample. The floor calibration comparison carries forward the 1.01% MC option check formerly run from
+`scratch/residual_2026-11-25_floors/floor_calibration.py`; that scratch script is retired.
+
+The report also tests recalibration out of sample across chronological config eras. It splits eligible `pre_flip`
+questions at the median `bot_comment_created_at` time, computed across binary and multiple-choice questions together;
+the two halves share that boundary even though they remain under one config. The later half is scored using a fit on
+the earlier half, and each subsequent era is scored using eligible questions from all preceding halves and eras. For
+each test era it fits binary Platt scaling and isotonic regression, or multiple-choice power scaling, and scores the
+later questions with `spot_peer_delta`. It skips a test era when fewer than 50 training questions are available for its
+question type, and counts missing forecast timestamps and other exclusions. The JSON and Markdown report show the
+split boundary. Per-era rows report training and test counts, fitted parameters where applicable, and mean spot-peer
+change with resolution-day cluster intervals; the pooled row averages the held-out question changes. Positive change
+means the fitted layer would have helped, but a layer still requires a decisive out-of-sample era test before shipping.
+
+The concluding ghost comparison has data only before the agent-forecaster merge. The MC discrimination table compares the published forecast, each complete member vector, and the ghost when an
+archive is supplied. It reports top accuracy, normalized rank and probability of the winning option, counterfactual
+spot peer and paired delta where both forecasts can be scored, and symmetric counts for member-only and published-
+only top rankings. Top accuracy scores the first tied option in option order when a ballot ties at the top; the two
+directional counts treat a winner tied at the maximum as on top in both directions, and rank averages tied positions. The ghost comparison groups forecasts by outcome-blind distance from the published
+vector and reports counterfactual changes by distance; binary distance is absolute probability difference, MC uses
+total variation, and numeric or discrete uses the published-grid CDF distance. Ghost status counts explain unjoined
+and unscoreable records. Every distance bin also keeps its question ids, URLs, distances and spot-peer changes in the
+JSON, ordered from the lowest change for trace review. The markdown report prints those lists once in the all-era
+section and omits distances below 0.05. The descriptive slice ranking and worst-decile list provide additional
+follow-up cohorts for review.
+
+Every number in the report is in SPOT PEER points. Point accounting reads `spot_peer_score`; member counterfactuals
+and binary or MC ghost changes go through `spot_peer_delta`. Numeric and discrete ghost changes are the difference of
+`numeric_log_score` between the ghost CDF (rebuilt on the published grid) and the published CDF, which equals
+`spot_peer_delta` on the resolving-bucket masses because `numeric_log_score` already carries the continuous halving;
+a test pins the equivalence. Binary and MC ghosts are clamped with the historical bounds active at
+`bot_comment_created_at`; MC probabilities use the production clamp-and-renormalize function. The same prepared ghost
+values feed the loss-attribution report and `scripts/score_ghosts.py`. The numeric ghost CDF uses the production PCHIP
+builder and published grid constraints; it does not add a separate CDF clamp. `scripts/score_ghosts.py` reports
+LOG-score deltas, so label units when quoting the two side by side. Alternatives that assign zero or negative
+probability to the realized outcome are excluded from score changes and counted; they remain visible in the related
+accuracy and status counts. The report gives an interval only when a cell has at least 10 observations across at least
+5 UTC resolution-day clusters; each section reports its own exclusions, including excluded spot-peer totals where
+available.
+
+The member MC audit revives backlog decision-31 `"Time-of-tournament Brier averages, nr_forecasters stratification,
+per-model MC audit"`: complete member MC vectors are present on 130 of 130 resolved MC records in the 2026-11-25
+round. The symmetric counts on all eligible questions address backlog decision-11 `"Median drowns the correct
+dissenter"`; per-member rows remain diagnostic and do not rank members as an action, per backlog decision-15
+`"Per-model peer ranking as an action"`. The report does not re-run backlog decision-2 `"Retired calibration
+signatures (NO-right vs YES-right, fall 0.70-0.90 under-confidence, MC 0-5% bucket, 3D grid)"` or the
+clip-threshold sweep. Any change motivated by these diagnostics still needs the out-of-sample era test described
+above before it ships.
+
+Ghost marker parsing and joining now live in `metaculus_bot/performance_analysis/ghosts.py`, shared with
+`scripts/score_ghosts.py`; the historical ghost report joins records by post id. Its Opus continuation read pairs
+`GHOST_PRE_JSON` post ids with `member_forecast` question ids through `performance_analysis.id_mapping`, then requires
+the same run and `forecast_method=continuation`. It scores the raw pre-research and member values before publish
+clamping and reports unmatched, fallback and single-call exclusions separately. The report is an offline analysis of
+cached round data and a local telemetry archive, so it makes no paid research or model calls.
+
 ## Receipts behind the survivor-conditional markers
 
 `FORECASTERS_SURVIVED`, `EXTREME_CALL` and `THIN_PUBLISH_FLOOR` are described as mechanisms
@@ -943,6 +1259,11 @@ three. Receipt: `scratch/residual_2026-08-31/gemini_review/RECOMMENDATION.md` §
 field names are a data contract with the research archive, so a field is added rather than
 renamed or repurposed in place. What each one means, and the trap behind it where there is
 one:
+
+The comments list can return an archived stub for a long comment, ending with `Content Truncated`
+and a link to `/api/comments/<id>/`. The collector fetches that comment detail
+endpoint before parsing, and requires its top-level `text` field to be a non-empty string.
+The research archive backfill uses the same recovery before extracting research text.
 
 - `per_model_forecasts` carries one entry per ensemble member on a non-stacked comment. On a
   stacked comment it collapses to the stacker's single aggregate, so any median or spread
@@ -1019,6 +1340,9 @@ one:
   collector, and `_process_single_question` skips it with a WARNING ahead of `parse_resolution`,
   which would otherwise file it under "Unknown question type" and make the exclusion look like a
   parser bug. See "Date questions are excluded from the dataset" below.
+- `platform` (`"metaculus"` or `"mantic"`) is stamped by `records_from_posts` on every record
+  pulled since 2026-11-19. Older records do not carry it and are all Metaculus, so read it
+  through `id_mapping.record_platform`, never `record["platform"]`.
 
 ## Recovering per-model forecasts
 
@@ -1328,13 +1652,12 @@ the in-range band above the declared p99 sits at the platform minimum step. A pu
 Mantic aggregate is shaped differently by construction, because `floor_published_tails`
 (`numeric/out_of_range_floor.py`) raises each open tail to at least 5%, as far as the other
 tail leaves room, and rescales the interior, so its `tail mass` would read 0.05 rather than 0.01 and its band multiples would
-not match these figures. Today that is moot: no Mantic record enters the dataset (the
-collector is Metaculus-only, see the archive section above). It is the first thing to
-re-derive if one ever does.
+not match these figures. Today that is moot: no Mantic record enters the round dataset (see
+"Mantic records" above). It is the first thing to re-derive if one ever does.
 
 There is deliberately NO publish-time `STARVED_OUTER_TAIL` WARN. The reason, and what a
 no-plumbing alternative would have to measure instead, are in the code comment above
-`STARVED_OUTER_TAIL_FLOOR_MULTIPLE` and tracked in `FUTURE.md`.
+`STARVED_OUTER_TAIL_FLOOR_MULTIPLE` and tracked in backlog task-29 "Watch items, no action while they hold".
 
 ## Question-supply counts need post status `closed`
 
@@ -1366,11 +1689,11 @@ now reaches the collector. It does not enter the dataset:
 `collector.py` `_process_single_question` skips it with a WARNING naming the question and
 the post (`Skipping Q<id> (post <id>): date question, excluded from residual analysis by
 decision`), ahead of `parse_resolution`, which would otherwise have filed it under "Unknown
-question type" and made the exclusion look like a parser bug. The backtest
-(`backtest/question_prep.py`) and the ablation harness (`ablation/run_pdf.py`) carry the same
-exclusion at their own seams, and `scripts/score_ghosts.py` counts date ghosts by type and says
-in its report that none can be scored. The decision is recorded in `FUTURE.md` "Mantic
-Crucible" and holds until a date question has resolved under the live date path. A round pull
+question type" and made the exclusion look like a parser bug. The backtest manifest
+(`backtest/manifest.py`) builds from this dataset and accepts binary, multiple-choice, numeric
+and discrete questions only, and
+`scripts/score_ghosts.py` counts date ghosts by type and says
+in its report that none can be scored. The decision is recorded in backlog task-26 "Mantic, awaiting live data" and holds until a date question has resolved under the live date path. A round pull
 over a tournament with date questions logs one such WARNING per resolved date question; their
 count is the number of resolved questions the round is not reading.
 
@@ -1451,6 +1774,40 @@ logs a WARNING and contributes nothing; an optional slug whose file is missing i
 is how a probed-but-empty successor tournament is meant to behave. `label` and `prior_label` are
 the provenance strings a record carries, so they are the round names and not paths.
 
+### Optional ability fit for a round
+
+Round construction and `write_round_outputs` do not fit model abilities. To opt in, pass a current
+trace-review index explicitly to the maintained `round_ability` entry point after building the dataset:
+
+```python
+from metaculus_bot.performance_analysis.round_ability import fit_round_ability
+
+dataset = build_round_dataset(spec)
+write_round_outputs(dataset)
+fit_round_ability(dataset, index_dir=Path("backtests/trace_index"))
+```
+
+`fit_round_ability(dataset)` returns `None` and reads or writes nothing. Supplying `index_dir` runs
+an offline CPU fit using the shared hierarchical model and writes its standard tables and diagnostics
+under `<round_dir>/model_ability/`. The usual `spec`, `draws`, `tune`, `chains` and `seed` fitting arguments
+are available; `spec` here is the model's `Spec` enum, rather than the round's `RoundSpec`.
+
+The perf pulls alone do not provide the shared fit's member-row table. Build the trace index from the
+current round and telemetry archive using the maintained trace-review tooling (`docs/trace_review.md`)
+before requesting this lane. For an already staged round, the offline index command is
+`make trace_index ARGS="--perf-dataset scratch/residual_<date>/perf_all_tagged.json --skip-fresh-pull --platforms metaculus"`.
+The function loads rankable member rows through the shared loader, keeps
+only Metaculus questions present in the round, and rejects mismatched question types or configuration
+eras before sampling. It does not refresh the index or fetch anything. Use an index rebuilt after any
+re-resolution, since the round does not rescore the index's stored member values against new outcomes.
+
+`summary.json` includes `round_coverage`: round questions with and without rankable members, questions
+in the index outside the round, and selected member rows before the shared cohort and sparse-model
+exclusions. Those exclusions remain in the standard ability summary. Missing member rows contribute
+no inferred score. Read these coverage counts and the fit diagnostics before interpreting comparisons;
+this lane keeps the existing model-ability treatment of record sources and does not change round
+headline aggregates.
+
 ### What the spine does, in order
 
 1. Loads the prior round's tagged file once, and reads three things off it: the baselines this
@@ -1473,6 +1830,11 @@ the provenance strings a record carries, so they are the round names and not pat
    in the archive cannot silently un-tag a known-degraded question.
 7. Flags novelty and the exclusion cohorts, then tags Metaculus-side score movement and
    cross-checks the local ternary against the pull-side diff's distribution.
+
+`tag_fresh_records` is steps 5 to 7 without the platform-rescore half, for records pulled outside a
+round (the trace-review index's overlay of questions resolved since the newest round). It calls the
+same private functions in the same order, so such a record carries the era, weight, novelty and
+cohort tags the next round will give it; `build_round_dataset` itself does not call it.
 
 ### Two invariants
 
@@ -1615,3 +1977,30 @@ lands twice or not at all. The one thing that must agree is checked: `_log_pull_
 warns when the local ternary `platform_rescored_pull_tag` distribution departs from the pull's own
 `tag_distribution`. Both sides do read the same quantity for the two shared fields, by different
 route on each end, for the reason the previous section gives.
+
+
+## Aggregation replay
+
+`metaculus_bot.performance_analysis.aggregation_replay` (`make aggregation_replay ARGS="--records A.json [B.json ...] --output-dir DIR"`)
+re-aggregates every resolved question's members under each combining rule and prices each rule against the median. It
+is offline and free. Inputs are round pulls (`perf_<slug>.json`, whose file name supplies the tournament) and tagged
+round files (`perf_all_tagged.json`, whose records carry `source_tournament`); a question id repeated across files takes
+the record from the last file given. A question is eligible when it is resolved and replayable, outside the exclusion
+cohorts, not a confirmed stacker record, and has at least three named members that can each be scored on their own;
+anonymous `Forecaster N` keys are dropped, and every exclusion is counted in the output.
+
+Numeric and discrete questions form one family, compared on the pointwise median of the members' CDFs, the pointwise
+mean (the equal-weight mixture production publishes since December 2026), and the 50/50 average of the two. Binary and
+multiple choice are compared on the median and the mean. Each rule's log score comes from `member_replay`'s
+`replay_subset_score`, and the probability it put on the outcome from `replay_subset_outcome_probability`, which reads
+the same aggregate, so the spot-peer change (`spot_peer_delta`, mean or blend against the median) and the score always
+describe one curve. Summaries never pool research source classes. Within each source class and family there are three
+cuts: every eligible question, the triple era, and the four-member roster that preceded the agent forecaster (the `fall_four_member` sub-era). Each cut reports the mean score, the mean of
+the worst 10% of questions and the minimum for every rule, the summed change by where the outcome fell under the median
+(outside the range, the lower or upper 10% tail, or the centre), and the ten worst questions under the median. When a cut
+spans at least two tournaments and twenty questions it also gets the shared hierarchical paired fit
+(`compare_paired`, questions nested in tournaments) with the strict sampler gate; a smaller cut says why it was not
+fitted. Outputs: `per_question.csv`, `summary.json` and `report.md`. `--allow-diagnostics-warnings` with small
+`--draws`/`--tune`/`--chains` is for smoke runs only.
+
+Collector and comment-backfill processes on the same machine share a request schedule in the user cache, including their unauthenticated identity checks. A 429 extends the shared wait by the greater of the retry backoff and `Retry-After`; this coordination does not cover other machines or live forecasting.

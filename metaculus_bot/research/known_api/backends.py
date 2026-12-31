@@ -22,25 +22,31 @@ import asyncio
 import logging
 import os
 import re
+import sqlite3
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from itertools import islice
-from typing import Any, cast
+from typing import Any, Literal, cast
 from xml.etree.ElementTree import ParseError
 
 import aiohttp
 import pandas as pd
 import trafilatura
+from yfinance import cache as yfinance_cache
 
 from metaculus_bot.constants import (
     DOCUMENT_TEXT_MAX_PAGES,
     DOCUMENT_TEXT_MAX_SECONDS,
     FRED_API_KEY_ENV,
+    KNOWN_API_CSV_MAX_ROWS,
     SEC_EDGAR_CONTACT_EMAIL_ENV,
+    YAHOO_SQLITE_CACHE_MAX_ATTEMPTS,
+    YAHOO_SQLITE_CACHE_RETRY_DELAY_S,
 )
 from metaculus_bot.research import document_text, fred_rendering, sec_edgar, ts_fetch
-from metaculus_bot.research.known_api.result import KnownApiResult
+from metaculus_bot.research.known_api.result import KnownApiResult, KnownApiSourcedText
 from metaculus_bot.research.known_api.translate import KnownApiCall
 from metaculus_bot.research.market_retrieval import generation, queries, rendering, venues
 from metaculus_bot.research.market_retrieval.http import PLATFORM_HTTP_TIMEOUT, read_json_capped
@@ -51,6 +57,8 @@ logger = logging.getLogger(__name__)
 
 # The async bound declines a slow result; the FRED and Yahoo clients carry the transport bound.
 FRED_YAHOO_CALL_TIMEOUT_S = 15.0
+_YAHOO_CACHE_INIT_LOCK = threading.Lock()
+_YAHOO_SQLITE_OPERATIONAL_ERRORS = (sqlite3.OperationalError, yfinance_cache._peewee.OperationalError)
 # The default read is the recent window; the driver widens it with start/end when it needs history.
 DEFAULT_OBSERVATIONS = 30
 # The hard cap: a windowed read never renders more than this, newest kept.
@@ -106,12 +114,7 @@ def _lookback_years(start: date | None, end: date | None) -> int:
 
 
 def _window(series: pd.Series, *, start: date | None, end: date | None) -> pd.Series:
-    """Slice ``series`` to ``[start, end]`` then to the recent/cap bound, newest observations kept.
-
-    With no ``start`` the default is the last :data:`DEFAULT_OBSERVATIONS`; an explicit window is
-    honoured and then capped at :data:`MAX_OBSERVATIONS`, so a wide range can never render an
-    unbounded table.
-    """
+    """Clean and slice ``series`` to the inclusive requested window."""
     clean = series.dropna().sort_index()
     # An empty FRED series carries a RangeIndex, so a Timestamp comparison would raise; bail first.
     if clean.empty:
@@ -120,8 +123,21 @@ def _window(series: pd.Series, *, start: date | None, end: date | None) -> pd.Se
         clean = clean[clean.index >= pd.Timestamp(start)]
     if end is not None:
         clean = clean[clean.index <= pd.Timestamp(end)]
-    limit = MAX_OBSERVATIONS if start is not None else min(DEFAULT_OBSERVATIONS, MAX_OBSERVATIONS)
-    return clean.tail(limit)
+    return clean
+
+
+def _csv_payload(series: pd.Series, stem: str, first_releases: pd.Series | None = None) -> tuple[str, bytes]:
+    """The workspace CSV, named by the observation span it holds rather than the requested bounds."""
+    frame = series.tail(KNOWN_API_CSV_MAX_ROWS).rename("value").to_frame()
+    filename = f"{stem}_{frame.index[0]:%Y-%m-%d}_{frame.index[-1]:%Y-%m-%d}.csv"
+    frame.index.name = "date"
+    if first_releases is not None:
+        frame["first_release"] = first_releases
+    return filename, frame.to_csv(date_format="%Y-%m-%d").encode()
+
+
+def _display_window(series: pd.Series, start: date | None) -> pd.Series:
+    return series.tail(MAX_OBSERVATIONS if start is not None else DEFAULT_OBSERVATIONS)
 
 
 def _summary_lines(series: pd.Series) -> list[str]:
@@ -135,7 +151,7 @@ def _summary_lines(series: pd.Series) -> list[str]:
     return lines
 
 
-def _observation_lines(series: pd.Series, *, total: int) -> list[str]:
+def _observation_lines(series: pd.Series, *, total: int, series_label: str, units: str) -> list[str]:
     """Newest-first observation rows, with a caption when the window was capped."""
     newest_first = series.iloc[::-1]
     caption = f"- Observations (newest first, {len(series)} of {total}"
@@ -144,25 +160,38 @@ def _observation_lines(series: pd.Series, *, total: int) -> list[str]:
         f"; capped at {MAX_OBSERVATIONS})" if len(series) == MAX_OBSERVATIONS and total > MAX_OBSERVATIONS else ")"
     )
     rows = [
-        f"  - {cast(pd.Timestamp, ts).strftime('%Y-%m-%d')}: {format_decimal_value(float(value))}"
+        f"  - {series_label}; units: {units}; {cast(pd.Timestamp, ts).strftime('%Y-%m-%d')}: "
+        f"{format_decimal_value(float(value))}"
         for ts, value in newest_first.items()
     ]
     return [caption + "\n" + "\n".join(rows)]
 
 
-def _render_series_block(*, header: str, source_url: str, series: pd.Series, total: int) -> str:
-    parts = [header, f"Source: {source_url}", *_summary_lines(series), *_observation_lines(series, total=total)]
+def _render_series_block(
+    *, header: str, source_url: str, series: pd.Series, total: int, series_label: str, units: str
+) -> str:
+    parts = [
+        header,
+        f"Source: {source_url}",
+        *_summary_lines(series),
+        *_observation_lines(series, total=total, series_label=series_label, units=units),
+    ]
     return "\n".join(parts)
 
 
-async def _bounded(sync_call: Callable[[], KnownApiResult], *, label: str) -> KnownApiResult:
+async def _bounded(
+    sync_call: Callable[[], KnownApiResult], *, label: str, timeout_s: float = FRED_YAHOO_CALL_TIMEOUT_S
+) -> KnownApiResult:
     """Run a blocking backend in a thread with a bounded response wait."""
     try:
-        return await asyncio.wait_for(asyncio.to_thread(sync_call), timeout=FRED_YAHOO_CALL_TIMEOUT_S)
+        return await asyncio.wait_for(asyncio.to_thread(sync_call), timeout=timeout_s)
     except TimeoutError:
-        logger.warning("known_api %s timed out after %ss", label, FRED_YAHOO_CALL_TIMEOUT_S)
+        logger.warning("known_api %s timed out after %ss", label, timeout_s)
         return KnownApiResult(
-            status="error", content_markdown=f"{label} timed out after {FRED_YAHOO_CALL_TIMEOUT_S}s.", source_url=""
+            status="error",
+            content_markdown=f"{label} timed out after {timeout_s}s.",
+            source_url="",
+            error_type="TimeoutError",
         )
 
 
@@ -179,12 +208,23 @@ def _fred_search_sync(text: str, api_key: str) -> KnownApiResult:
         return KnownApiResult(
             status="empty", content_markdown=f"FRED search for {text!r} matched no series.", source_url=""
         )
-    zipped = zip(
-        list(hits.index), _column(hits, "title"), _column(hits, "frequency"), _column(hits, "units"), strict=True
+    records = list(
+        zip(
+            list(hits.index),
+            _column(hits, "title"),
+            _column(hits, "frequency"),
+            _column(hits, "units"),
+            strict=True,
+        )
     )
     rows = [f"FRED series matching {text!r}:"]
-    rows += [f"- {series_id}: {title} ({frequency}; {units})" for series_id, title, frequency, units in zipped]
-    return KnownApiResult(status="ok", content_markdown="\n".join(rows), source_url="https://fred.stlouisfed.org/")
+    rendered_rows = [f"- {series_id}: {title} ({frequency}; {units})" for series_id, title, frequency, units in records]
+    rows += rendered_rows
+    return KnownApiResult(
+        status="ok",
+        content_markdown="\n".join(rows),
+        source_url="https://fred.stlouisfed.org/",
+    )
 
 
 def _fred_series_keyed_sync(
@@ -197,12 +237,14 @@ def _fred_series_keyed_sync(
     return _render_fred(series_id, data, source_url, fred=fred, start=start, end=end, first_release=first_release)
 
 
-def _fred_series_keyless_sync(series_id: str, *, start: date | None, end: date | None) -> KnownApiResult:
+def _fred_series_keyless_sync(
+    series_id: str, *, start: date | None, end: date | None, first_release: bool
+) -> KnownApiResult:
     source_url = f"https://fred.stlouisfed.org/series/{series_id}"
     # revises=False: a live read wants current values, matching the keyed path (this is not a backtest).
     spec = ts_fetch.SeriesSpec(source="fred", series_id=series_id)
     data = ts_fetch.fetch_series(spec, end or _today(), lookback_years=_lookback_years(start, end))
-    return _render_fred(series_id, data, source_url, fred=None, start=start, end=end, first_release=False)
+    return _render_fred(series_id, data, source_url, fred=None, start=start, end=end, first_release=first_release)
 
 
 def _render_fred(
@@ -216,41 +258,63 @@ def _render_fred(
     first_release: bool,
 ) -> KnownApiResult:
     total = int(data.dropna().shape[0])
-    windowed = _window(data, start=start, end=end)
+    full_window = _window(data, start=start, end=end)
+    windowed = _display_window(full_window, start)
     if windowed.empty:
         return KnownApiResult(
             status="empty",
             content_markdown=f"FRED series {series_id!r} has no observations in the window.",
             source_url=source_url,
         )
-    title = _fred_title(fred, series_id)
+    title, units = _fred_series_metadata(fred, series_id)
     # The rendered observations are the current vintage; label the first-release table only if it renders.
-    note = _fred_first_release_note(fred, series_id, windowed) if (first_release and fred is not None) else ""
+    releases = (
+        fred_rendering._fetch_fred_first_releases(fred, series_id, full_window.index[0])
+        if first_release and fred is not None
+        else None
+    )
+    release_lines = (
+        fred_rendering._first_release_lines(windowed, releases) if releases is not None and not releases.empty else []
+    )
+    note = "\n" + "\n".join(release_lines) if release_lines else ""
     header = f"### {series_id} ({title})" + (" [with first-release comparison]" if note else "")
-    block = _render_series_block(header=header, source_url=source_url, series=windowed, total=total) + note
-    return KnownApiResult(status="ok", content_markdown=block, source_url=source_url, links=[source_url])
+    series_label = f"{series_id} ({title})"
+    block = (
+        _render_series_block(
+            header=header,
+            source_url=source_url,
+            series=windowed,
+            total=total,
+            series_label=series_label,
+            units=units,
+        )
+        + note
+    )
+    return KnownApiResult(
+        status="ok",
+        content_markdown=block,
+        source_url=source_url,
+        links=[source_url],
+        local_payload=_csv_payload(full_window, f"fred_{series_id}_first-release-{first_release}", releases),
+    )
 
 
-def _fred_title(fred: Any, series_id: str) -> str:
+def _fred_series_metadata(fred: Any, series_id: str) -> tuple[str, str]:
     if fred is None:
-        return series_id
+        return series_id, "not supplied by the keyless CSV response"
     try:
         info = fred.get_series_info(series_id)
     except (ValueError, OSError, ParseError):  # title is cosmetic enrichment; fall back to the id
-        return series_id
-    if isinstance(info, pd.DataFrame) and "title" in info.columns:
-        return str(info["title"].iloc[0])
-    if isinstance(info, pd.Series) and "title" in info.index:
-        return str(info["title"])
-    return series_id
-
-
-def _fred_first_release_note(fred: Any, series_id: str, windowed: pd.Series) -> str:
-    observation_start = windowed.index[0]
-    first_releases = fred_rendering._fetch_fred_first_releases(fred, series_id, observation_start)
-    if first_releases is None or first_releases.empty:
-        return ""
-    return "\n" + "\n".join(fred_rendering._first_release_lines(windowed, first_releases))
+        return series_id, "not returned by FRED metadata"
+    if isinstance(info, pd.DataFrame):
+        title = str(info["title"].iloc[0]) if "title" in info.columns else series_id
+        units = str(info["units"].iloc[0]) if "units" in info.columns else "not returned by FRED metadata"
+        return title, units
+    if isinstance(info, pd.Series):
+        title = str(info["title"]) if "title" in info.index else series_id
+        units = str(info["units"]) if "units" in info.index else "not returned by FRED metadata"
+        return title, units
+    return series_id, "not returned by FRED metadata"
 
 
 async def fred_series(
@@ -287,7 +351,7 @@ async def fred_series(
                 )
             if api_key:
                 return _fred_series_keyed_sync(series_id, api_key, start=start, end=end, first_release=first_release)
-            return _fred_series_keyless_sync(series_id, start=start, end=end)
+            return _fred_series_keyless_sync(series_id, start=start, end=end, first_release=first_release)
         except ts_fetch.FetchError as exc:
             return KnownApiResult(
                 status="not_found", content_markdown=f"FRED {series_id!r}: {exc}", source_url=source_url
@@ -319,12 +383,38 @@ async def fred_series(
     return await _bounded(_run, label=f"FRED {search or series_id}")
 
 
+def _initialize_yahoo_timezone_cache() -> None:
+    with _YAHOO_CACHE_INIT_LOCK:
+        timezone_cache = yfinance_cache.get_tz_cache()
+        assert timezone_cache is not None
+        try:
+            timezone_cache.initialise()
+        except _YAHOO_SQLITE_OPERATIONAL_ERRORS:
+            db = timezone_cache.db
+            if db is not None and not db.is_closed():
+                db.close()
+            raise
+
+
 def _yahoo_history_sync(ticker: str, *, start: date | None, end: date | None, column: str) -> KnownApiResult:
     source_url = f"https://finance.yahoo.com/quote/{ticker}/history/"
-    spec = ts_fetch.SeriesSpec(source="yfinance", series_id=ticker, column=column)  # type: ignore[arg-type]
+    match column:
+        case "Close":
+            series_column: Literal["Close", "High", "Low", "Open"] = "Close"
+        case "High":
+            series_column = "High"
+        case "Low":
+            series_column = "Low"
+        case "Open":
+            series_column = "Open"
+        case _:
+            raise ValueError(f"unsupported Yahoo Finance column: {column!r}")
+    _initialize_yahoo_timezone_cache()
+    spec = ts_fetch.SeriesSpec(source="yfinance", series_id=ticker, column=series_column)
     data = ts_fetch.fetch_series(spec, end or _today(), lookback_years=_lookback_years(start, end))
     total = int(data.dropna().shape[0])
-    windowed = _window(data, start=start, end=end)
+    full_window = _window(data, start=start, end=end)
+    windowed = _display_window(full_window, start)
     if windowed.empty:
         return KnownApiResult(
             status="empty",
@@ -332,8 +422,23 @@ def _yahoo_history_sync(ticker: str, *, start: date | None, end: date | None, co
             source_url=source_url,
         )
     header = f"### {ticker} (Yahoo Finance {column})"
-    block = _render_series_block(header=header, source_url=source_url, series=windowed, total=total)
-    return KnownApiResult(status="ok", content_markdown=block, source_url=source_url, links=[source_url])
+    series_label = f"{ticker} (Yahoo Finance {column})"
+    units = "not supplied by the yfinance history response"
+    block = _render_series_block(
+        header=header,
+        source_url=source_url,
+        series=windowed,
+        total=total,
+        series_label=series_label,
+        units=units,
+    )
+    return KnownApiResult(
+        status="ok",
+        content_markdown=block,
+        source_url=source_url,
+        links=[source_url],
+        local_payload=_csv_payload(full_window, f"yahoo_{ticker}_{column}"),
+    )
 
 
 async def yahoo_history(
@@ -358,15 +463,36 @@ async def yahoo_history(
             return KnownApiResult(
                 status="not_found", content_markdown=f"Yahoo Finance {ticker!r}: {exc}", source_url=source_url
             )
-        except (OSError, ValueError) as exc:
-            logger.warning("known_api Yahoo %s failed (%s): %s", ticker, type(exc).__name__, exc)
+        except (*_YAHOO_SQLITE_OPERATIONAL_ERRORS, OSError, ValueError) as exc:
+            reason = type(exc).__name__
+            if isinstance(exc, _YAHOO_SQLITE_OPERATIONAL_ERRORS) and str(exc).casefold().startswith(
+                ("database is locked", "database table is locked")
+            ):
+                reason = "sqlite_cache_locked"
+            else:
+                logger.warning("known_api Yahoo %s failed (%s): %s", ticker, reason, exc)
             return KnownApiResult(
                 status="error",
-                content_markdown=f"Yahoo fetch failed ({type(exc).__name__}): {exc}",
+                content_markdown=f"Yahoo Finance {ticker!r} failed ({reason}): {exc}",
                 source_url=source_url,
+                error_type=reason,
             )
 
-    return await _bounded(_run, label=f"Yahoo {ticker}")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + FRED_YAHOO_CALL_TIMEOUT_S
+    result = await _bounded(_run, label=f"Yahoo {ticker}", timeout_s=FRED_YAHOO_CALL_TIMEOUT_S)
+    if result.error_type != "sqlite_cache_locked":
+        return result
+    for _ in range(1, YAHOO_SQLITE_CACHE_MAX_ATTEMPTS):
+        if deadline - loop.time() <= YAHOO_SQLITE_CACHE_RETRY_DELAY_S:
+            break
+        await asyncio.sleep(YAHOO_SQLITE_CACHE_RETRY_DELAY_S)
+        result = await _bounded(_run, label=f"Yahoo {ticker}", timeout_s=deadline - loop.time())
+        if result.error_type != "sqlite_cache_locked":
+            break
+    status = "recovered" if result.status == "ok" else "exhausted"
+    logger.warning("YAHOO_CACHE: ticker=%s status=%s error=sqlite_cache_locked", ticker, status)
+    return result
 
 
 async def _kalshi_fetch_json(session: Any, url: str, *, budget: KalshiGetBudget | None = None) -> dict | None:
@@ -450,12 +576,56 @@ def _render_matches(matches: list[MarketMatch], venue: str) -> KnownApiResult:
         return KnownApiResult(status="not_found", content_markdown=f"No {venue} market matched.", source_url="")
     snapshot = MarketSnapshot(matches=rows, pool_size=len(rows), forecast_time=datetime.now(tz=UTC))
     links = [row.market_url for row in rows if row.market_url]
+    content_markdown = rendering.render_snapshot(snapshot, rules_char_limit=None)
     return KnownApiResult(
         status="ok",
-        content_markdown=rendering.render_snapshot(snapshot),
+        content_markdown=content_markdown,
         source_url=links[0] if links else "",
         links=links,
+        sourced_texts=_snapshot_sourced_texts(rows, content_markdown),
     )
+
+
+def _snapshot_sourced_texts(matches: list[MarketMatch], content_markdown: str) -> list[KnownApiSourcedText]:
+    lines = content_markdown.splitlines()
+    table_header = next(
+        index
+        for index, line in enumerate(lines)
+        if line.startswith("|") and line.strip().strip("|").split("|")[0].strip() == "platform"
+    )
+    market_rows: list[list[str]] = []
+    current_rows: list[str] = []
+    for line in lines[table_header + 2 :]:
+        if not line.startswith("|"):
+            break
+        platform = line.strip().strip("|").split("|")[0].strip()
+        if platform != rendering.CHILD_ROW_MARKER:
+            if current_rows:
+                market_rows.append(current_rows)
+            current_rows = [line]
+        else:
+            current_rows.append(line)
+    if current_rows:
+        market_rows.append(current_rows)
+    if len(market_rows) != len(matches):
+        raise ValueError("Market snapshot rows do not match its rendered market groups")
+
+    sourced_texts = [
+        KnownApiSourcedText(source_url=match.market_url, text="\n".join(rendered_rows))
+        for match, rendered_rows in zip(matches, market_rows, strict=True)
+        if match.market_url
+    ]
+    rules_heading = "### Resolution criteria / rules"
+    rules_section = content_markdown.partition(rules_heading)[2]
+    rule_lines = [line for line in rules_section.splitlines() if line.startswith("- **")]
+    if len(rule_lines) != len(matches):
+        raise ValueError("Market snapshot rules do not match its rendered markets")
+    sourced_texts.extend(
+        KnownApiSourcedText(source_url=match.market_url, text=rule_line)
+        for match, rule_line in zip(matches, rule_lines, strict=True)
+        if match.market_url
+    )
+    return sourced_texts
 
 
 async def market_snapshot(
@@ -514,17 +684,24 @@ def _extract_filing_text(doc: sec_edgar.FilingDocument) -> str:
 
 async def _edgar_submissions(session: Any, cik: str) -> KnownApiResult:
     subs = await sec_edgar.company_submissions(session, cik)
-    source_url = f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={subs.cik}"
+    source_url = f"{sec_edgar.DATA_BASE_URL}/submissions/CIK{sec_edgar.pad_cik(subs.cik)}.json"
     lines = [
         f"### {subs.name} (CIK {subs.cik})",
         f"Source: {source_url}",
         "Recent filings (form, filed, period, document):",
     ]
-    lines += [
+    filings = subs.filings[:EDGAR_FILINGS_ROWS]
+    rendered_rows = [
         f"- {filing.form} filed {filing.filing_date} (period {filing.report_date}): {filing.primary_document_url}"
-        for filing in subs.filings[:EDGAR_FILINGS_ROWS]
+        for filing in filings
     ]
-    return KnownApiResult(status="ok", content_markdown="\n".join(lines), source_url=source_url, links=[source_url])
+    lines += rendered_rows
+    return KnownApiResult(
+        status="ok",
+        content_markdown="\n".join(lines),
+        source_url=source_url,
+        links=[source_url],
+    )
 
 
 async def _edgar_document(session: Any, url: str) -> KnownApiResult:
@@ -534,7 +711,12 @@ async def _edgar_document(session: Any, url: str) -> KnownApiResult:
         return KnownApiResult(
             status="empty", content_markdown=f"SEC EDGAR filing {url} carried no extractable text.", source_url=doc.url
         )
-    return KnownApiResult(status="ok", content_markdown=text, source_url=doc.url, links=[doc.url])
+    return KnownApiResult(
+        status="ok",
+        content_markdown=text,
+        source_url=doc.url,
+        links=[doc.url],
+    )
 
 
 async def edgar(call: KnownApiCall) -> KnownApiResult | None:

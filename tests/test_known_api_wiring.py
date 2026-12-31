@@ -1,4 +1,4 @@
-"""The known-API rung wiring: fanout, provenance, and shared market resources."""
+"""The known-API rung wiring: fanout and shared market resources."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import pandas as pd
 import pytest
 
 from metaculus_bot.research import resolution_source
-from metaculus_bot.research.agentic import provenance
 from metaculus_bot.research.agentic import tools as agentic_tools
 from metaculus_bot.research.fetch_ladder.context import LadderContext
 from metaculus_bot.research.known_api import backends, wiring
@@ -122,16 +121,7 @@ async def test_explicit_market_tool_and_rung_zero_share_session_and_budget(monke
     session = object()
     ctx = LadderContext(session=session)
     specs = agentic_tools.build_gap_fill_tools("topic", ctx=ctx)
-    assert [spec.name for spec in specs] == [
-        "search_news",
-        "search_web",
-        "fetch",
-        "read_document",
-        "view_image",
-        "fred_series",
-        "yahoo_history",
-        "market_snapshot",
-    ]
+    assert "market_snapshot" in {spec.name for spec in specs}
 
     seen: list[tuple[object, backends.KalshiGetBudget]] = []
 
@@ -182,7 +172,3 @@ async def test_resolution_source_uses_known_api_rung_before_page_fetch(monkeypat
     assert results[0].links == [url]
     assert seen_sessions == [session]
     assert session.requested == []
-
-
-async def test_known_api_is_a_fetched_provenance_method() -> None:
-    assert provenance._method_to_tier("known_api") == "fetched"

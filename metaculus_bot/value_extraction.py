@@ -28,10 +28,11 @@ import math
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Literal
 
+import openai
 from forecasting_tools import BinaryPrediction, GeneralLlm, PredictedOptionList
 from forecasting_tools.data_models.multiple_choice_report import PredictedOption
 from forecasting_tools.data_models.numeric_report import Percentile
@@ -131,6 +132,64 @@ def _repair_infidelity_reason(candidate: str, repaired: str) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class TailProbability:
+    """One optional tail declaration, keeping an invalid stated number for telemetry."""
+
+    value: float | None = None
+    status: Literal["valid", "missing", "invalid"] = "missing"
+
+
+@dataclass(frozen=True)
+class TailProbabilities:
+    """Per-side declarations from the same accepted block as the percentiles."""
+
+    below: TailProbability = field(default_factory=TailProbability)
+    above: TailProbability = field(default_factory=TailProbability)
+
+
+def _tail_probability(value: float | None, *, declared: bool) -> TailProbability:
+    if not declared:
+        return TailProbability()
+    valid = value is not None and math.isfinite(value) and 0.0 <= value < 1.0
+    return TailProbability(value=value, status="valid" if valid else "invalid")
+
+
+def _tail_probabilities_from_block(
+    block: StructuredBlock, *, open_lower_bound: bool, open_upper_bound: bool
+) -> TailProbabilities:
+    if not isinstance(block, (NumericStructured, DateStructured)):
+        raise TypeError(f"expected a percentile block, got {type(block).__name__}")
+    return _validate_tail_probabilities(
+        block.prob_below_lower_bound,
+        block.prob_above_upper_bound,
+        below_declared="prob_below_lower_bound" in block.model_fields_set,
+        above_declared="prob_above_upper_bound" in block.model_fields_set,
+        open_lower_bound=open_lower_bound,
+        open_upper_bound=open_upper_bound,
+    )
+
+
+def _validate_tail_probabilities(
+    below_value: float | None,
+    above_value: float | None,
+    *,
+    below_declared: bool,
+    above_declared: bool,
+    open_lower_bound: bool,
+    open_upper_bound: bool,
+) -> TailProbabilities:
+    below = _tail_probability(below_value, declared=below_declared)
+    above = _tail_probability(above_value, declared=above_declared)
+    if open_lower_bound and open_upper_bound and below.status == "valid" and above.status == "valid":
+        assert below.value is not None
+        assert above.value is not None
+        if below.value + above.value >= 1.0:
+            below = TailProbability(value=below.value, status="invalid")
+            above = TailProbability(value=above.value, status="invalid")
+    return TailProbabilities(below=below, above=above)
+
+
 @dataclass
 class ExtractionOutcome[T]:
     """A validated forecast value plus which ladder rung produced it."""
@@ -138,6 +197,7 @@ class ExtractionOutcome[T]:
     value: T
     rung: Rung
     block_present: bool
+    tail_probabilities: TailProbabilities | None = None
 
 
 @dataclass
@@ -146,6 +206,7 @@ class _DeterministicHit[T]:
 
     value: T
     rung: Rung
+    tail_probabilities: TailProbabilities | None = None
 
 
 def _log_extraction(
@@ -176,6 +237,7 @@ def _try_candidate[T](
     label: str,
     failures: list[str],
     question_id: int | None,
+    extract_tail_probabilities: Callable[[StructuredBlock], TailProbabilities] | None,
 ) -> _DeterministicHit[T] | None:
     """Strict-parse then ``json_repair`` ONE candidate body; None when neither yields a value.
 
@@ -196,7 +258,11 @@ def _try_candidate[T](
         strict = parse_structured_payload(candidate, qtype, log_failures=False)
         if strict is not None:
             try:
-                return _DeterministicHit(value=validate(convert_block(strict)), rung="block")
+                return _DeterministicHit(
+                    value=validate(convert_block(strict)),
+                    rung="block",
+                    tail_probabilities=extract_tail_probabilities(strict) if extract_tail_probabilities else None,
+                )
             except (ValueError, TypeError) as exc:
                 # Why: json_repair cannot alter valid JSON; see docs/value_extraction.md "The ladder: design notes".
                 failures.append(f"block: {label}: {exc}")
@@ -230,7 +296,11 @@ def _try_candidate[T](
             len(candidate),
             len(repaired),
         )
-    return _DeterministicHit(value=value, rung="repair")
+    return _DeterministicHit(
+        value=value,
+        rung="repair",
+        tail_probabilities=extract_tail_probabilities(payload_model) if extract_tail_probabilities else None,
+    )
 
 
 async def _run_ladder[T](
@@ -242,6 +312,7 @@ async def _run_ladder[T](
     llm_extract: Callable[[], Awaitable[T]],
     question_id: int | None,
     model_name: str,
+    extract_tail_probabilities: Callable[[StructuredBlock], TailProbabilities] | None = None,
 ) -> ExtractionOutcome[T]:
     """Shared rung driver. ``convert_block``/``validate`` raise ValueError to fail a rung."""
     failures: list[str] = []
@@ -273,6 +344,7 @@ async def _run_ladder[T](
             label=f"candidate {rank + 1}/{len(walk)}",
             failures=failures,
             question_id=question_id,
+            extract_tail_probabilities=extract_tail_probabilities,
         )
         if hit is None:
             continue
@@ -288,12 +360,14 @@ async def _run_ladder[T](
                 " | ".join(failures),
             )
         _log_extraction(qtype, hit.rung, block_present=block_present, question_id=question_id, model_name=model_name)
-        return ExtractionOutcome(value=hit.value, rung=hit.rung, block_present=block_present)
+        return ExtractionOutcome(
+            value=hit.value, rung=hit.rung, block_present=block_present, tail_probabilities=hit.tail_probabilities
+        )
 
     # --- Rung 3: LLM parser salvage ---------------------------------------
     try:
         value = validate(await llm_extract())
-    except Exception as exc:  # noqa: BLE001  # HARNESS-SCAN-EXEMPT-broad-except  # terminal rung: fold ANY parser failure into the typed ladder error so callers see one exception type
+    except (ValueError, TypeError, RuntimeError, TimeoutError, openai.APIError) as exc:
         failures.append(f"llm: {type(exc).__name__}: {exc}")
     else:
         logger.warning(
@@ -306,7 +380,12 @@ async def _run_ladder[T](
             " | ".join(failures),
         )
         _log_extraction(qtype, "llm", block_present=block_present, question_id=question_id, model_name=model_name)
-        return ExtractionOutcome(value=value, rung="llm", block_present=block_present)
+        return ExtractionOutcome(
+            value=value,
+            rung="llm",
+            block_present=block_present,
+            tail_probabilities=TailProbabilities() if extract_tail_probabilities else None,
+        )
 
     # --- Rung 4: typed failure --------------------------------------------
     raise ValueExtractionError(
@@ -421,6 +500,8 @@ async def extract_numeric(
     prompt_notes: str = "",
     question_id: int | None = None,
     model_name: str = "",
+    open_lower_bound: bool = True,
+    open_upper_bound: bool = True,
 ) -> ExtractionOutcome[list[Percentile]]:
     """Extract the ``STANDARD_PERCENTILES`` set (caller feeds it to ``sanitize_percentiles``).
 
@@ -439,6 +520,9 @@ async def extract_numeric(
         llm_extract=_llm,
         question_id=question_id,
         model_name=model_name,
+        extract_tail_probabilities=lambda block: _tail_probabilities_from_block(
+            block, open_lower_bound=open_lower_bound, open_upper_bound=open_upper_bound
+        ),
     )
 
 
@@ -472,6 +556,8 @@ async def extract_date(
     prompt_notes: str = "",
     question_id: int | None = None,
     model_name: str = "",
+    open_lower_bound: bool = True,
+    open_upper_bound: bool = True,
 ) -> ExtractionOutcome[list[Percentile]]:
     """Extract a date question's ``STANDARD_PERCENTILES`` set as EPOCH SECONDS (UTC floats).
 
@@ -498,6 +584,9 @@ async def extract_date(
         llm_extract=_llm,
         question_id=question_id,
         model_name=model_name,
+        extract_tail_probabilities=lambda block: _tail_probabilities_from_block(
+            block, open_lower_bound=open_lower_bound, open_upper_bound=open_upper_bound
+        ),
     )
 
 
@@ -513,7 +602,7 @@ class McForecast:
     ``option_list`` is the pre-``clamp_and_renormalize_mc`` ``PredictedOptionList`` the
     runner publishes from. ``declared_probs`` is the SAME options' probabilities as the
     block or the parser declared them, in ``question.options`` order, BEFORE the
-    pre-construction ``clamp_and_renormalize_probs`` (which exists so ft 0.2.92's
+    pre-construction ``clamp_and_renormalize_probs`` (which exists so ft's
     ``PredictedOptionList`` validator is a no-op). The list can never carry them, since it
     is clamped on construction, and they are what the MEMBER_FORECAST marker's ``raw``
     field records. Every rung of ``extract_mc`` produces both halves from one ordered

@@ -1,10 +1,13 @@
+import asyncio
 import logging
+import threading
 import time
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from forecasting_tools import GeneralLlm
+from forecasting_tools.ai_models.general_llm import VisionMessageData
 from litellm.exceptions import APIError, RateLimitError, ServiceUnavailableError
 
 from metaculus_bot import fallback_openrouter
@@ -19,9 +22,15 @@ from metaculus_bot.credit_telemetry import (
     reset_donated_key_state_cache,
 )
 from metaculus_bot.fallback_openrouter import (
+    _DEPRECATION_ALERTS,
     DONATED_KEY_PROVIDERS,
     FallbackOpenRouterLlm,
+    MultimodalLlm,
+    MultimodalPrompt,
+    _record_deprecation_if_matched,
     build_llm_with_openrouter_fallback,
+    check_deprecation_alerts_and_exit,
+    clear_deprecation_alerts,
     get_credit_key_fallback_count,
     get_donated_404_fallback_count,
     get_generic_key_fallback_count,
@@ -40,6 +49,40 @@ from metaculus_bot.fallback_openrouter import (
 # every suite replaying it asserts against the same bytes — the constant's own comment
 # explains why that matters.
 from tests.conftest import PRODUCTION_KEY_LIMIT_403
+
+
+class TestMultimodalPrompt:
+    @pytest.mark.asyncio
+    async def test_system_prompt_survives_transport(self, monkeypatch):
+        llm = MultimodalLlm(model="openrouter/openai/gpt-4o")
+        seen = []
+
+        async def direct(prompt):
+            seen.extend(llm.model_input_to_message(prompt))
+            return MagicMock(data="answer")
+
+        monkeypatch.setattr(llm, "_mockable_direct_call_to_model", direct)
+        assert await llm.invoke(MultimodalPrompt("prompt", (("YWJj", "auto"),)), "system") == "answer"
+        assert [message["role"] for message in seen] == ["system", "user"]
+        assert seen[0]["content"] == "system"
+
+    def test_existing_inputs_match_general_llm(self):
+        model = "openrouter/openai/gpt-4o"
+        original = GeneralLlm(model=model)
+        replacement = MultimodalLlm(model=model)
+        for prompt in ("plain text", VisionMessageData(prompt="chart", b64_image="YWJj", image_resolution="low")):
+            assert replacement.model_input_to_message(prompt) == original.model_input_to_message(prompt)
+            assert replacement.model_input_to_message(prompt, "system") == original.model_input_to_message(
+                prompt, "system"
+            )
+
+    def test_multiple_images_form_one_user_message(self):
+        model = MultimodalLlm(model="openrouter/openai/gpt-4o")
+        messages = model.model_input_to_message(
+            MultimodalPrompt("prompt", (("YWJj", "auto"), ("ZGVm", "low"))), "system"
+        )
+        assert [message["role"] for message in messages] == ["system", "user"]
+        assert [part["type"] for part in messages[-1]["content"]] == ["text", "image_url", "image_url"]
 
 
 def _api_error(status: int, message: str) -> APIError:
@@ -881,19 +924,23 @@ class TestBuilder:
         llm = build_llm_with_openrouter_fallback("openrouter/google/gemini-3.5-flash")
         assert isinstance(llm, FallbackOpenRouterLlm)
 
-    def test_builder_plain_for_google_pro_blocklisted_when_toggle_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """gemini-3.1-pro is pinned to the personal key via the blocklist even with
+    @pytest.mark.parametrize("model", ["gemini-3.1-pro-preview", "gemini-4-argon", "gemini-4-carbon"])
+    def test_builder_plain_for_google_pro_blocklisted_when_toggle_on(
+        self, monkeypatch: pytest.MonkeyPatch, model: str
+    ) -> None:
+        """Blocklisted Google models are pinned to the personal key even with
         the donated toggle ON — so the builder returns a plain GeneralLlm (no
         donated attempt, no 429, no fallback-counter bump), while a flash model in
         the same env returns a FallbackOpenRouterLlm.
 
         Temporary workaround; see DONATED_KEY_BLOCKED_GOOGLE_MODELS
-        (``TODO(gemini-3.1-pro-donated)``) and FUTURE.md.
+        (``TODO(gemini-3.1-pro-donated)``) and the retired design log (git history).
         """
         monkeypatch.setenv("OAI_ANTH_OPENROUTER_KEY", "special")
         monkeypatch.setenv("OPENROUTER_API_KEY", "general")
         monkeypatch.setenv("GEMINI_USE_DONATED_OPENROUTER_KEY", "true")
-        pro = build_llm_with_openrouter_fallback("openrouter/google/gemini-3.1-pro-preview")
+        assert should_route_via_donated_key(f"openrouter/google/{model}") is False
+        pro = build_llm_with_openrouter_fallback(f"openrouter/google/{model}")
         assert isinstance(pro, GeneralLlm)
         assert not isinstance(pro, FallbackOpenRouterLlm)
         flash = build_llm_with_openrouter_fallback("openrouter/google/gemini-3.5-flash")
@@ -1005,11 +1052,6 @@ class TestDeprecationTripwire:
 
     def test_records_deprecation_404(self) -> None:
         """A canonical OpenRouter deprecation 404 is recorded with model + msg."""
-        from metaculus_bot.fallback_openrouter import (
-            _DEPRECATION_ALERTS,
-            _record_deprecation_if_matched,
-            clear_deprecation_alerts,
-        )
 
         clear_deprecation_alerts()
         msg = "Grok 4.1 Fast is deprecated. xAI recommends switching to Grok 4.3"
@@ -1020,11 +1062,6 @@ class TestDeprecationTripwire:
 
     def test_does_not_record_unrelated_error(self) -> None:
         """Plain 401/429/etc. don't match — false positives turn CI red without cause."""
-        from metaculus_bot.fallback_openrouter import (
-            _DEPRECATION_ALERTS,
-            _record_deprecation_if_matched,
-            clear_deprecation_alerts,
-        )
 
         clear_deprecation_alerts()
         for msg in (
@@ -1041,11 +1078,6 @@ class TestDeprecationTripwire:
 
     def test_check_exits_on_populated_list(self) -> None:
         """Tripwire fires sys.exit(1) when at least one deprecation was seen."""
-        from metaculus_bot.fallback_openrouter import (
-            _record_deprecation_if_matched,
-            check_deprecation_alerts_and_exit,
-            clear_deprecation_alerts,
-        )
 
         clear_deprecation_alerts()
         _record_deprecation_if_matched("x-ai/grok-4.1-fast", "Grok 4.1 Fast is deprecated.")
@@ -1056,10 +1088,6 @@ class TestDeprecationTripwire:
 
     def test_check_returns_silently_on_empty(self) -> None:
         """No deprecation observed → tripwire is a no-op (run completes cleanly)."""
-        from metaculus_bot.fallback_openrouter import (
-            check_deprecation_alerts_and_exit,
-            clear_deprecation_alerts,
-        )
 
         clear_deprecation_alerts()
         # Must not raise SystemExit
@@ -1271,8 +1299,6 @@ class TestFallbackAccountingConcurrency:
     @pytest.mark.asyncio
     async def test_blocking_probe_does_not_stall_the_event_loop(self) -> None:
         """A slow probe must not prevent other tasks from making progress."""
-        import asyncio
-        import time
 
         ticks: list[int] = []
 
@@ -1304,7 +1330,6 @@ class TestFallbackAccountingConcurrency:
 
         Guards the trap in the fix itself: the accounting has to run on the event loop.
         """
-        import asyncio
 
         def _drained() -> DonatedKeyState:
             return DonatedKeyState.DRAINED
@@ -1588,16 +1613,21 @@ class TestProbeCannotOutlastItsBudget:
         not subtracted from ``alertable``.
         """
 
+        release_probe = threading.Event()
+
         def never_answers() -> DonatedKeyState:
-            time.sleep(5.0)  # far past the patched cap; the wait_for must not wait for it
+            release_probe.wait(timeout=3.0)
             return DonatedKeyState.DRAINED
 
         monkeypatch.setattr(fallback_openrouter, "classify_donated_key_state", never_answers)
 
         started = time.monotonic()
-        await fallback_openrouter.record_donated_key_fallback(
-            "openrouter/openai/gpt-5.6-sol", Exception(PRODUCTION_KEY_LIMIT_403)
-        )
+        try:
+            await fallback_openrouter.record_donated_key_fallback(
+                "openrouter/openai/gpt-5.6-sol", Exception(PRODUCTION_KEY_LIMIT_403)
+            )
+        finally:
+            release_probe.set()
         elapsed = time.monotonic() - started
 
         assert elapsed < 2.0, f"probe held the fallback for {elapsed:.1f}s despite a 0.2s cap"

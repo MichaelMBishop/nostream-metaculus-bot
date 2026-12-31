@@ -37,6 +37,7 @@ from metaculus_bot.performance_analysis.parsing import (
     annotate_forecaster_bullets_with_models,
     detect_historical_stacker_signature,
     extract_model_display_name_from_reasoning,
+    parse_explanation_detail_status,
     parse_forecaster_model_map,
     parse_forecasters_used_marker,
     parse_inferred_stacker_outcome,
@@ -153,6 +154,15 @@ class TestParseForecastersUsedMarker:
 
     def test_whitespace_tolerant(self):
         assert parse_forecasters_used_marker("<!--   FORECASTERS_USED=2/3   -->") == (2, 3)
+
+
+class TestParseExplanationDetailStatus:
+    def test_explicit_incomplete_detail_is_unknown(self):
+        assert parse_explanation_detail_status("# SUMMARY\n<!-- EXPLANATION_DETAIL=unknown -->") == "unknown"
+
+    def test_unmarked_historical_comment_stays_unclassified(self):
+        assert parse_explanation_detail_status("# SUMMARY\nOld comment") is None
+        assert parse_explanation_detail_status(None) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1642,6 +1652,31 @@ def _mc_block(option_probs: dict[str, float]) -> str:
 
 class TestBlockFirstNumericPercentiles:
     """parse_per_model_numeric_percentiles: JSON block first, prose regex fallback."""
+
+    def test_other_type_block_is_skipped_without_warning(self, caplog: pytest.LogCaptureFixture) -> None:
+        # The collector probes every comment for numeric percentiles before it knows the type, so a
+        # binary or MC block is "not numeric", never a parse failure worth a WARNING per member.
+        comment = (
+            "## R1: Forecaster 1 Reasoning\n"
+            "Model: openrouter/openai/gpt-5.5\n\n"
+            f"Probability: 40%\n\n{_binary_block(0.4)}\n\n"
+            "## R1: Forecaster 2 Reasoning\n"
+            "Model: openrouter/anthropic/claude-opus-5.5\n\n"
+            f"{_mc_block({'A': 0.7, 'B': 0.3})}\n"
+        )
+        with caplog.at_level(logging.WARNING):
+            result = parse_per_model_numeric_percentiles(comment)
+        assert result == {}
+        assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+    def test_trailing_other_type_block_does_not_hide_a_valid_numeric_block(self) -> None:
+        numeric = _numeric_block({"0.1": 1.0, "0.5": 2.0, "0.9": 3.0})
+        comment = (
+            "## R1: Forecaster 1 Reasoning\n"
+            "Model: openrouter/openai/gpt-5.5\n\n"
+            f"{numeric}\n\nRecap:\n{_binary_block(0.4)}\n"
+        )
+        assert parse_per_model_numeric_percentiles(comment) == {"gpt-5.5": [(10.0, 1.0), (50.0, 2.0), (90.0, 3.0)]}
 
     def test_post_change_comment_parses_via_block(self):
         # No prose "Percentile X: V" lines at all — values live only in the block.

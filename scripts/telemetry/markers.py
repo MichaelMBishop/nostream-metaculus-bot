@@ -111,6 +111,34 @@ def _parse_line_ts(line: str) -> str | None:
 # Why: question= leads on gap-fill v2/ghost, trails elsewhere. Receipt: docs/telemetry_markers.md "Parsing notes".
 MARKER_SPECS: list[MarkerSpec] = [
     MarkerSpec(
+        "resolution_image_cache_miss",
+        re.compile(r"RESOLUTION_IMAGE_CACHE_MISS:\s*url=(?P<url>\S+)"),
+    ),
+    MarkerSpec(
+        "research_loop_fallback",
+        re.compile(
+            r"RESEARCH_LOOP_FALLBACK:\s*question=(?P<question>\S+)\s+reason=(?P<reason>\S+)\s+outcome=(?P<outcome>\S+)"
+        ),
+        qid_kind=QID_KIND_QUESTION_ID,
+    ),
+    MarkerSpec(
+        "mantic_solo_fallback",
+        re.compile(r"MANTIC_SOLO_FALLBACK:\s*question=(?P<question>\S+)"),
+        qid_kind=QID_KIND_QUESTION_ID,
+    ),
+    MarkerSpec(
+        "anthropic_forecast_route",
+        re.compile(r"ANTHROPIC_FORECAST_ROUTE:\s*model=(?P<model>\S+)\s+route=(?P<route>\S+)\s+reason=(?P<reason>\S+)"),
+    ),
+    MarkerSpec(
+        "anthropic_research_route",
+        re.compile(
+            r"ANTHROPIC_RESEARCH_ROUTE:\s*question=(?P<question>\S+)\s+model=(?P<model>\S+)"
+            r"\s+route=(?P<route>\S+)\s+reason=(?P<reason>\S+)"
+        ),
+        qid_kind=QID_KIND_POST_ID,  # agentic_gap_fill.py passes question.page_url (post id)
+    ),
+    MarkerSpec(
         "extraction_rung",
         re.compile(
             r"EXTRACTION_RUNG:\s*question=(?P<question>\S+)\s+model=(?P<model>.+?)"
@@ -128,6 +156,32 @@ MARKER_SPECS: list[MarkerSpec] = [
         qid_kind=QID_KIND_QUESTION_ID,  # value_extraction.py emits question.id_of_question
     ),
     MarkerSpec(
+        "research_tool_failure",
+        re.compile(
+            r"RESEARCH_TOOL_FAILURE:\s+question=(?P<question>\S+)\s+tool=(?P<tool>\S+)"
+            r"\s+error=(?P<error>\S+)\s+report=(?P<report>\S+)"
+        ),
+        qid_kind=QID_KIND_QUESTION_ID,
+    ),
+    MarkerSpec(
+        "yahoo_cache",
+        re.compile(r"YAHOO_CACHE:\s+ticker=(?P<ticker>\S+)\s+status=(?P<status>\S+)\s+error=(?P<error>\S+)"),
+        raw_fields=frozenset({"ticker"}),
+    ),
+    MarkerSpec(
+        "research_session",
+        re.compile(
+            r"(?:question=(?P<question>\S+)\s+)?RESEARCH_SESSION:\s+model=(?P<model>\S+)\s+stop=(?P<stop>\S+)\s+pre=(?P<pre>\S+)"
+            r"\s+steps=(?P<steps>\S+)\s+tool_calls=(?P<tool_calls>\S+)"
+            r"\s+searches=(?P<searches>\S+)\s+fetches=(?P<fetches>\S+)\s+rendered=(?P<rendered>\S+)"
+            r"\s+reads=(?P<reads>\S+)\s+dup_tool_calls=(?P<dup_tool_calls>\S+)"
+            r"\s+wall_s=(?P<wall_s>\S+)\s+python_calls=(?P<python_calls>\S+)"
+            r"\s+cache_read_tokens=(?P<cache_read_tokens>\S+)\s+cache_write_tokens=(?P<cache_write_tokens>\S+)"
+            r"\s+fallback_config=(?P<fallback_config>\S+)\s+error=(?P<error>.*)"
+        ),
+        qid_kind=QID_KIND_POST_ID,
+    ),
+    MarkerSpec(
         "gap_fill_v2",
         # Why: optional tail groups keep pre-branch logs harvestable. Receipt: docs/telemetry_markers.md "GAP_FILL_V2".
         re.compile(
@@ -142,6 +196,10 @@ MARKER_SPECS: list[MarkerSpec] = [
             r"\s+quote_mismatch_warnings=(?P<quote_mismatch_warnings>\S+)"
             r"\s+plan_gaps=(?P<plan_gaps>\S+)\s+plan_skipped=(?P<plan_skipped>\S+)"
             r"\s+conclude_gate_rejections=(?P<conclude_gate_rejections>\S+)"
+            r"(?:\s+python_calls=(?P<python_calls>\S+)\s+cache_read_tokens=(?P<cache_read_tokens>\S+)"
+            r"\s+cache_write_tokens=(?P<cache_write_tokens>\S+)\s+fallback_config=(?P<fallback_config>\S+))?"
+            r"(?:\s+conclusion_cache_read_tokens=(?P<conclusion_cache_read_tokens>\S+)"
+            r"\s+conclusion_cache_write_tokens=(?P<conclusion_cache_write_tokens>\S+))?"
             r"(?:\s+error=(?P<error>.*))?)?"
         ),
         qid_kind=QID_KIND_POST_ID,  # agentic_gap_fill.py emits question.page_url (post id)
@@ -155,6 +213,7 @@ MARKER_SPECS: list[MarkerSpec] = [
         ),
         qid_kind=QID_KIND_POST_ID,  # agentic_gap_fill.py log_prefix = question.page_url (post id)
     ),
+    # forecast_json includes optional bin_labels in grid order for per-bin dry runs.
     MarkerSpec(
         "ghost_pre_json",
         re.compile(r"(?:question=(?P<question>\S+)\s+)?GHOST_PRE_JSON:\s*(?P<forecast_json>\{.*\})\s*$"),
@@ -236,6 +295,16 @@ MARKER_SPECS: list[MarkerSpec] = [
         qid_kind=QID_KIND_QUESTION_ID,  # prediction_market.py emits question.id_of_question
     ),
     MarkerSpec(
+        "kalshi_catalogue",
+        # Why: optional tail keeps pre-2026-12-22 logs harvestable. Receipt: docs/telemetry_markers.md "KALSHI_CATALOGUE".
+        re.compile(
+            r"Kalshi catalogue:\s*events=(?P<events>\d+)\s+pages=(?P<pages>\d+)\s+complete=(?P<complete>\S+)"
+            r"\s+token=(?P<token>\S+)"
+            r"(?:\s+refusals=(?P<refusals>\S+)\s+waited_s=(?P<waited_s>\S+)"
+            r"\s+others_tokens_per_s=(?P<others_tokens_per_s>\S+)\s+refill_per_s=(?P<refill_per_s>\S+))?"
+        ),
+    ),
+    MarkerSpec(
         "market_child_render",
         # Why: named+collapsed==outcomes; else a render bug. Receipt: docs/telemetry_markers.md "MARKET_CHILD_RENDER".
         re.compile(
@@ -274,6 +343,16 @@ MARKER_SPECS: list[MarkerSpec] = [
             r"\s+spread_applied=(?P<spread_applied>\S+)"
         ),
         qid_kind=QID_KIND_QUESTION_ID,  # numeric/pipeline.py emits question.id_of_question
+    ),
+    MarkerSpec(
+        "numeric_stated_tail",
+        # Why: separates declared tails from constructed mass. Receipt: docs/telemetry_markers.md "NUMERIC_STATED_TAIL".
+        re.compile(
+            r"NUMERIC_STATED_TAIL:\s*question=(?P<question>\S+)\s+model=(?P<model>.+?)"
+            r"\s+bound=(?P<bound>\S+)\s+stated=(?P<stated>\S+)\s+status=(?P<status>\S+)"
+            r"\s+dropped_percentiles=(?P<dropped_percentiles>\S+)\s+resulting_mass=(?P<resulting_mass>\S+)"
+        ),
+        qid_kind=QID_KIND_QUESTION_ID,  # forecaster_runners.py emits question.id_of_question
     ),
     MarkerSpec(
         "numeric_aggregate_grid_mismatch",
@@ -347,6 +426,16 @@ MARKER_SPECS: list[MarkerSpec] = [
         re.compile(r"FRED_UNKNOWN_SERIES:\s*series_id=(?P<series_id>\S+)\s+proposed_by=(?P<proposed_by>\S+)"),
     ),
     MarkerSpec(
+        "continuation_python",
+        re.compile(r"CONTINUATION_PYTHON:\s*continuation_python_calls=(?P<continuation_python_calls>\d+)"),
+    ),
+    MarkerSpec(
+        "continuation_research",
+        re.compile(r"CONTINUATION_RESEARCH:\s*question=(?P<question>\S+)\s+tool_calls=(?P<tool_calls>\d+)"),
+        qid_kind=QID_KIND_POST_ID,
+    ),
+    MarkerSpec("asknews_out_of_credits", re.compile(r"ASKNEWS_OUT_OF_CREDITS:\s*provider=(?P<provider>\S+)")),
+    MarkerSpec(
         "asknews_no_articles",
         re.compile(
             r"ASKNEWS_NO_ARTICLES:\s*question=(?P<question>\S+)\s+hot=(?P<hot>\d+)\s+historical=(?P<historical>\d+)"
@@ -362,7 +451,8 @@ MARKER_SPECS: list[MarkerSpec] = [
             r"(?:\s+reason=(?P<reason>\S+))?(?:\s+route=(?P<route>\S+))?"
             r"(?:\s+failure_class=(?P<failure_class>\S+))?(?:\s+exc=(?P<exc>\S+))?(?:\s+server=(?P<server>\S+))?"
             r"(?:\s+passages_returned=(?P<passages_returned>\S+))?(?:\s+passages_grounded=(?P<passages_grounded>\S+))?"
-            r"(?:\s+fallback_used=(?P<fallback_used>\S+))?"
+            r"(?:\s+fallback_used=(?P<fallback_used>\S+))?(?:\s+digest_outcome=(?P<digest_outcome>\S+))?"
+            r"(?:\s+digest_scope=(?P<digest_scope>\S+))?"
             r"(?:\s+caller=(?P<caller>\S+))?"
         ),
         qid_kind=QID_KIND_QUESTION_ID,  # resolution_source.py emits question.id_of_question
@@ -452,9 +542,13 @@ MARKER_SPECS: list[MarkerSpec] = [
             r"\s+qtype=(?P<qtype>\S+)\s+raw=(?P<raw>\S+)\s+published=(?P<published>\S+)"
             r"(?:\s+oor_low=(?P<oor_low>\S+)\s+oor_high=(?P<oor_high>\S+))?"
             r"(?:\s+elicitation=(?P<elicitation>\S+))?"
+            r"(?:\s+stated_tails=(?P<stated_tails>\S+))?"
+            r"(?:\s+forecast_method=(?P<forecast_method>\S+))?"
+            r"(?:\s+cache_read_tokens=(?P<cache_read_tokens>\S+)"
+            r"\s+cache_write_tokens=(?P<cache_write_tokens>\S+))?"
         ),
         qid_kind=QID_KIND_QUESTION_ID,  # every emitter passes question.id_of_question
-        raw_fields=frozenset({"raw", "published"}),
+        raw_fields=frozenset({"raw", "published", "stated_tails"}),
     ),
     MarkerSpec(
         "percentile_roundtrip",
@@ -667,7 +761,7 @@ MARKER_SPECS: list[MarkerSpec] = [
     ),
     MarkerSpec(
         "gemini_unsupported_attribution",
-        # Why: emitted only when unsupported > 0. Receipt: docs/telemetry_markers.md "GEMINI_UNSUPPORTED_ATTRIBUTION".
+        # Why: historical production telemetry remains parseable. Receipt: docs/telemetry_markers.md "GEMINI_UNSUPPORTED_ATTRIBUTION".
         re.compile(
             r"GEMINI_UNSUPPORTED_ATTRIBUTION:\s*question=(?P<question>\S+)\s+tagged=(?P<tagged>\S+)"
             r"\s+unsupported=(?P<unsupported>\S+)\s+groups=(?P<groups>\S+)\s+labels=(?P<labels>\S+)"
@@ -807,7 +901,7 @@ MARKER_SPECS: list[MarkerSpec] = [
         "stacker_outcome",
         re.compile(
             r"<!--\s*STACKER_OUTCOME="
-            r"(?P<outcome>primary|fallback_llm|fallback_median|fallback_mean|skipped_config_off|skipped)"
+            r"(?P<outcome>primary|fallback_llm|fallback_median|fallback_base_mean|fallback_mean|skipped_config_off|skipped)"
             r"\s*-->",
             re.IGNORECASE,
         ),
@@ -826,6 +920,11 @@ MARKER_SPECS: list[MarkerSpec] = [
         "forecasters_used",
         # Why: in the comment, not stdout; here for completeness. Receipt: docs/telemetry_markers.md "FORECASTERS_USED".
         re.compile(r"<!--\s*FORECASTERS_USED=(?P<used>\d+)/(?P<configured>\d+)\s*-->", re.IGNORECASE),
+    ),
+    MarkerSpec(
+        "explanation_detail",
+        # Why: in the comment, not stdout; here for completeness. Receipt: docs/telemetry_markers.md "EXPLANATION_DETAIL".
+        re.compile(r"<!--\s*EXPLANATION_DETAIL=(?P<value>unknown)\s*-->", re.IGNORECASE),
     ),
 ]
 

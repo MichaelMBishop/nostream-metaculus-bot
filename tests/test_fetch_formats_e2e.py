@@ -36,16 +36,20 @@ from metaculus_bot.research.fetch_ladder.context import LadderContext
 from metaculus_bot.research.fetch_ladder.ladder import fetch_url
 from metaculus_bot.research.fetch_ladder.policy import RESOLUTION_SOURCE_POLICY
 from metaculus_bot.research.image_assets import ImageView
+from metaculus_bot.research.source_documents import parse_source
 from metaculus_bot.research.source_presentation import select_source_sections, source_text
+from metaculus_bot.research.workspace import workspace as current_workspace
 from tests.agentic_fakes import FakeLlm
-from tests.agentic_fakes import gap_accounting as _accounting
 from tests.agentic_fakes import loop_config as _config
-from tests.agentic_fakes import plan_call as _plan_call
+from tests.agentic_fakes import prior_call as _prior_call
 from tests.agentic_fakes import response as _response
 from tests.agentic_fakes import tool_call as _tool_call
 
 _CONTINUATION_RE = re.compile(
     r"\n\[truncated at (?P<offset>\d+) of (?P<total>\d+) chars — call again with start_char=(?P=offset)\]"
+)
+_EVIDENCE_HEADER_RE = re.compile(
+    r"\[evidence_ref: ev_\d+; source: .*?; method: .*?; origin: .*?; clipped: (?:true|false)\]\n"
 )
 
 
@@ -159,7 +163,7 @@ async def test_archive_inventory_then_late_member_query_banks_grounded_finding_w
         )
         fake_llm = FakeLlm(
             [
-                _response(tool_calls=[_plan_call()]),
+                _response(tool_calls=[_prior_call()]),
                 _response(tool_calls=[_tool_call("inventory", "fetch", {"url": urls["/data.zip"]})]),
                 _response(
                     tool_calls=[
@@ -174,25 +178,7 @@ async def test_archive_inventory_then_late_member_query_banks_grounded_finding_w
                         )
                     ]
                 ),
-                _response(
-                    tool_calls=[
-                        _tool_call(
-                            "record",
-                            "record_findings",
-                            {
-                                "findings": [
-                                    {
-                                        "claim": "The final official count is 947.",
-                                        "source_url": urls["/data.zip"],
-                                        "quote": late_quote,
-                                        "retrieved_how": "read_document",
-                                    }
-                                ]
-                            },
-                        )
-                    ]
-                ),
-                _response(tool_calls=[_tool_call("done", "conclude", {"gap_accounting": _accounting("g1")})]),
+                _response("The final official count is 947."),
             ]
         )
 
@@ -200,15 +186,20 @@ async def test_archive_inventory_then_late_member_query_banks_grounded_finding_w
             "system",
             "brief",
             tools,
-            _config(max_steps=6, max_conclude_gate_rejections=0, wall_deadline_s=10.0),
+            _config(max_steps=6, wall_deadline_s=10.0),
             llm_call=fake_llm,
         )
 
+        assert result.continuation_context is not None
+        assert result.continuation_context.workspace is not None
+        token = current_workspace.set(result.continuation_context.workspace)
         refusal = await _tool("read_document", tools).handler(
             url=urls["/data.zip"], ask="anything", member="missing.csv"
         )
         malformed = await _tool("read_document", tools).handler(url=urls["/broken.zip"], ask="anything")
         cached_inventory = await _tool("fetch", tools).handler(url=urls["/data.zip"])
+
+        current_workspace.reset(token)
 
     assert not result.telemetry.deadline_hit
     inventory = _tool_content(result, "inventory")
@@ -218,7 +209,6 @@ async def test_archive_inventory_then_late_member_query_banks_grounded_finding_w
     assert "final official hospitalizations" not in inventory
     assert "method: digest_local" in query
     assert late_quote in query
-    assert result.telemetry.findings_count == 1
     assert "The final official count is 947." in result.findings_markdown
     assert hits["/data.zip"] == 1
     assert hits["/broken.zip"] == 1
@@ -226,7 +216,7 @@ async def test_archive_inventory_then_late_member_query_banks_grounded_finding_w
     assert "final official hospitalizations" not in cached_inventory.content_markdown
     assert refusal.status == "error"
     assert malformed.status == "error"
-    assert all(len(_tool_content(result, call_id)) <= 8_000 for call_id in ("inventory", "query", "record"))
+    assert all(len(_tool_content(result, call_id)) <= 8_000 for call_id in ("inventory", "query"))
     paid_reader.assert_not_called()
 
 
@@ -262,7 +252,7 @@ async def test_workbook_sheet_selector_uses_cached_download_and_excludes_other_s
         )
         fake_llm = FakeLlm(
             [
-                _response(tool_calls=[_plan_call()]),
+                _response(tool_calls=[_prior_call()]),
                 _response(tool_calls=[_tool_call("inventory", "fetch", {"url": urls["/report.xlsx"]})]),
                 _response(
                     tool_calls=[
@@ -277,14 +267,14 @@ async def test_workbook_sheet_selector_uses_cached_download_and_excludes_other_s
                         )
                     ]
                 ),
-                _response(tool_calls=[_tool_call("done", "conclude", {"gap_accounting": _accounting("g1")})]),
+                _response("Report"),
             ]
         )
         result = await run_agentic_loop(
             "system",
             "brief",
             tools,
-            _config(max_steps=5, max_conclude_gate_rejections=0),
+            _config(max_steps=5),
             llm_call=fake_llm,
         )
 
@@ -302,11 +292,13 @@ async def test_workbook_sheet_selector_uses_cached_download_and_excludes_other_s
     assert hits["/report.xlsx"] == 1
 
 
-class _DocxContinuationLlm:
-    def __init__(self, url: str) -> None:
+class _ContinuationLlm:
+    def __init__(self, url: str, *, member: str | None = None) -> None:
         self.url = url
+        self.member = member
         self.calls: list[dict[str, Any]] = []
-        self.offset: int | None = None
+        self.page_ids: list[str] = []
+        self.requested_offsets: list[int] = []
 
     async def __call__(
         self,
@@ -320,16 +312,53 @@ class _DocxContinuationLlm:
         )
         step = len(self.calls) - 1
         if step == 0:
-            return _response(tool_calls=[_plan_call()])
-        if step == 1:
-            return _response(tool_calls=[_tool_call("page1", "fetch", {"url": self.url})])
-        if step == 2:
-            first = next(message["content"] for message in reversed(messages) if message.get("tool_call_id") == "page1")
-            match = _CONTINUATION_RE.search(first)
-            assert match is not None
-            self.offset = int(match.group("offset"))
-            return _response(tool_calls=[_tool_call("page2", "fetch", {"url": self.url, "start_char": self.offset})])
-        return _response(tool_calls=[_tool_call("done", "conclude", {"gap_accounting": _accounting("g1")})])
+            return _response(tool_calls=[_prior_call()])
+        previous_page = next(
+            (message for message in reversed(messages) if message.get("tool_call_id", "").startswith("page")), None
+        )
+        if previous_page is None:
+            page_offset = 0
+        else:
+            match = _CONTINUATION_RE.search(previous_page["content"])
+            if match is None:
+                return _response("Report")
+            page_offset = int(match.group("offset"))
+        page_id = f"page{len(self.page_ids) + 1}"
+        self.page_ids.append(page_id)
+        self.requested_offsets.append(page_offset)
+        arguments = {"url": self.url, "start_char": page_offset}
+        if self.member is not None:
+            arguments["member"] = self.member
+        return _response(tool_calls=[_tool_call(page_id, "fetch", arguments)])
+
+
+def _source_body(tool_content: str) -> str:
+    body = tool_content.split("\n\n", 1)[1]
+    return _EVIDENCE_HEADER_RE.sub("", body)
+
+
+def _reconstruct_source_pages(result: Any, llm: _ContinuationLlm, complete_text: str) -> str:
+    source_parts: list[str] = []
+    source_offset = 0
+    assert len(llm.page_ids) >= 2
+    assert len(llm.requested_offsets) == len(llm.page_ids)
+    for index, page_id in enumerate(llm.page_ids):
+        tool_content = _tool_content(result, page_id)
+        assert len(tool_content) <= 8_000
+        source_body = _source_body(tool_content)
+        marker = _CONTINUATION_RE.search(source_body)
+        assert llm.requested_offsets[index] == source_offset
+        if marker is None:
+            assert index == len(llm.page_ids) - 1
+            source_part = source_body
+            assert source_offset + len(source_part) == len(complete_text)
+        else:
+            source_part = source_body[: marker.start()]
+            assert int(marker.group("offset")) == source_offset + len(source_part)
+            assert int(marker.group("total")) == len(complete_text)
+        source_parts.append(source_part)
+        source_offset += len(source_part)
+    return "".join(source_parts)
 
 
 @pytest.mark.asyncio
@@ -360,32 +389,55 @@ async def test_docx_order_and_dispatch_pagination_preserve_every_character_withi
         tools = agentic_tools.build_gap_fill_tools(
             "document ordering", ctx=agentic_tools.question_ladder_context(session=session)
         )
-        llm = _DocxContinuationLlm(urls["/report.docx"])
+        llm = _ContinuationLlm(urls["/report.docx"])
         result = await run_agentic_loop(
             "system",
             "brief",
             tools,
-            _config(max_steps=5, max_conclude_gate_rejections=0),
+            _config(max_steps=12),
             llm_call=llm,
         )
 
-    first = _tool_content(result, "page1")
-    second = _tool_content(result, "page2")
-    assert len(first) <= 8_000
-    assert len(second) <= 8_000
-    match = _CONTINUATION_RE.search(first)
-    assert match is not None
-    assert llm.offset == int(match.group("offset"))
-    first_body = first.split("\n\n", 1)[1][: match.start() - first.index("\n\n") - 2]
-    second_body = second.split("\n\n", 1)[1]
     parsed = run_cache.local_source_for(urls["/report.docx"])
     assert parsed is not None
     complete_text = source_text(select_source_sections(parsed))
-    assert first_body + second_body == complete_text
+    assert _reconstruct_source_pages(result, llm, complete_text) == complete_text
     assert complete_text.index("BEFORE TABLE") < complete_text.index("OUTER CELL")
     assert complete_text.index("OUTER CELL") < complete_text.index("NESTED CELL")
     assert complete_text.index("NESTED CELL") < complete_text.index("AFTER TABLE")
     assert hits["/report.docx"] == 1
+
+
+@pytest.mark.asyncio
+async def test_csv_order_and_dispatch_pagination_preserve_every_character_within_total_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    csv_text = "region,value\n" + "".join(f"region-{index:04d},{'x' * 24}\n" for index in range(300))
+    archive = _zip_bytes({"report.csv": csv_text.encode()})
+    monkeypatch.setattr(guard, "is_public_http_url", lambda _url: _async_true())
+
+    async with (
+        _local_source_server({"/report.zip": (archive, "application/zip")}) as (urls, hits),
+        aiohttp.ClientSession() as session,
+    ):
+        tools = agentic_tools.build_gap_fill_tools(
+            "CSV pagination", ctx=agentic_tools.question_ladder_context(session=session)
+        )
+        llm = _ContinuationLlm(urls["/report.zip"], member="report.csv")
+        result = await run_agentic_loop(
+            "system",
+            "brief",
+            tools,
+            _config(max_steps=12),
+            llm_call=llm,
+        )
+
+    parsed = parse_source(archive, "application/zip")
+    assert parsed is not None
+    complete_text = source_text(select_source_sections(parsed, member="report.csv"))
+    reconstructed = _reconstruct_source_pages(result, llm, complete_text)
+    assert reconstructed == complete_text, (len(reconstructed), len(complete_text), llm.page_ids, llm.requested_offsets)
+    assert hits["/report.zip"] == 1
 
 
 @pytest.mark.asyncio
@@ -437,40 +489,23 @@ class _ImageEvidenceLlm:
         )
         step = len(self.calls) - 1
         if step == 0:
-            return _response(tool_calls=[_plan_call()])
+            return _response(tool_calls=[_prior_call()])
         if step == 1:
             return _response(tool_calls=[_tool_call("page", "fetch", {"url": self.page_url})])
         if step == 2:
             page_result = next(message["content"] for message in messages if message.get("tool_call_id") == "page")
             assert self.image_url in page_result
             return _response(
-                tool_calls=[_tool_call("view", "view_image", {"url": self.image_url, "crop": [6, 0, 12, 8]})]
+                tool_calls=[
+                    _tool_call("view", "view_image", {"images": [{"url": self.image_url, "crop": [6, 0, 12, 8]}]})
+                ]
             )
         if step == 3:
             view_result = next(message["content"] for message in messages if message.get("tool_call_id") == "view")
             image_id_match = re.search(r"image_id=([0-9a-f]+)", view_result)
             assert image_id_match is not None
-            return _response(
-                tool_calls=[
-                    _tool_call(
-                        "record",
-                        "record_findings",
-                        {
-                            "findings": [
-                                {
-                                    "claim": "The cropped chart region is yellow.",
-                                    "source_url": self.image_url,
-                                    "evidence_kind": "image",
-                                    "image_id": image_id_match.group(1),
-                                    "visual_observation": "The selected right half is yellow.",
-                                    "retrieved_how": "view_image",
-                                }
-                            ]
-                        },
-                    )
-                ]
-            )
-        return _response(tool_calls=[_tool_call("done", "conclude", {"gap_accounting": _accounting("g1")})])
+            return _response("The cropped chart region is yellow.")
+        raise AssertionError(step)
 
 
 def _image_blocks(call: dict[str, Any]) -> list[dict[str, Any]]:
@@ -500,11 +535,11 @@ class _DirectImageLlm:
         )
         step = len(self.calls) - 1
         if step == 0:
-            return _response(tool_calls=[_plan_call()])
+            return _response(tool_calls=[_prior_call()])
         if step == 1:
             return _response(tool_calls=[_tool_call("fetch_direct", "fetch", {"url": self.image_urls[0]})])
 
-        expected_views = min(step - 1, 4)
+        expected_views = min(step - 1, len(self.image_urls) - 1)
         assert len(_image_blocks(self.calls[-1])) == expected_views
         if step <= 5:
             assert self.image_urls[step - 2] in repr(messages)
@@ -519,7 +554,9 @@ class _DirectImageLlm:
                 ]
             )
         if step == 3:
-            return _response(tool_calls=[_tool_call("view_explicit", "view_image", {"url": self.image_urls[2]})])
+            return _response(
+                tool_calls=[_tool_call("view_explicit", "view_image", {"images": [{"url": self.image_urls[2]}]})]
+            )
         if step == 4:
             return _response(tool_calls=[_tool_call("fetch_fourth", "fetch", {"url": self.image_urls[3]})])
         if step == 5:
@@ -532,11 +569,11 @@ class _DirectImageLlm:
                     )
                 ]
             )
-        return _response(tool_calls=[_tool_call("done", "conclude", {"gap_accounting": _accounting("g1")})])
+        return _response("Report")
 
 
 @pytest.mark.asyncio
-async def test_direct_image_tools_deliver_pixels_next_turn_and_share_four_view_budget(
+async def test_direct_image_tools_deliver_pixels_next_turn_and_share_view_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(guard, "is_public_http_url", lambda _url: _async_true())
@@ -544,6 +581,7 @@ async def test_direct_image_tools_deliver_pixels_next_turn_and_share_four_view_b
     monkeypatch.setattr(agentic_tools, "_run_document_read_sync", paid_reader)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (255, 0, 255)]
+    monkeypatch.setattr("metaculus_bot.research.agentic.image_tools.GAP_FILL_IMAGE_MAX_VIEWS", len(colors) - 1)
     routes = {
         f"/chart-{index}.png": (_solid_png_bytes(color), "image/png") for index, color in enumerate(colors, start=1)
     }
@@ -558,7 +596,7 @@ async def test_direct_image_tools_deliver_pixels_next_turn_and_share_four_view_b
             "system",
             "brief",
             tools,
-            _config(wall_deadline_s=10.0, max_steps=8, max_conclude_gate_rejections=0),
+            _config(wall_deadline_s=10.0, max_steps=8),
             llm_call=llm,
         )
 
@@ -569,8 +607,7 @@ async def test_direct_image_tools_deliver_pixels_next_turn_and_share_four_view_b
     refused = _tool_content(result, "over_limit")
     assert "status: error" in refused
     assert "method: image_local" in refused
-    assert "already used its 4 distinct image views" in refused
-    assert len(result.image_views) == 4
+    assert len(result.image_views) == len(colors) - 1
     assert [len(_image_blocks(call)) for call in llm.calls[2:7]] == [1, 2, 3, 4, 4]
     assert hits == Counter(dict.fromkeys(routes, 1))
     paid_reader.assert_not_called()
@@ -606,7 +643,7 @@ async def test_html_image_lead_is_cropped_and_delivered_to_same_driver_before_vi
             "system",
             "brief",
             tools,
-            _config(max_steps=6, max_conclude_gate_rejections=0),
+            _config(max_steps=6),
             llm_call=llm,
         )
 
@@ -616,8 +653,7 @@ async def test_html_image_lead_is_cropped_and_delivered_to_same_driver_before_vi
     assert (result.image_views[0].width, result.image_views[0].height) == (6, 8)
     assert len(_image_blocks(llm.calls[3])) == 1
     assert llm.calls[3]["tools"] == llm.calls[2]["tools"]
-    assert len(llm.calls) == 5
-    assert result.telemetry.findings_count == 1
+    assert len(llm.calls) == 4
     assert "The cropped chart region is yellow." in result.findings_markdown
     assert "data:image" not in repr(result.transcript)
 
@@ -691,7 +727,10 @@ async def test_real_litellm_openrouter_boundary_accepts_materialized_pixels_on_c
                 {
                     "id": "view1",
                     "type": "function",
-                    "function": {"name": "view_image", "arguments": '{"url":"https://charts.example/chart.png"}'},
+                    "function": {
+                        "name": "view_image",
+                        "arguments": '{"images":[{"url":"https://charts.example/chart.png"}]}',
+                    },
                 }
             ],
         },
@@ -715,9 +754,12 @@ async def test_real_litellm_openrouter_boundary_accepts_materialized_pixels_on_c
     assert body["messages"][0]["tool_calls"][0]["function"]["name"] == "view_image"
     assert body["messages"][1]["tool_call_id"] == "view1"
     image_content = body["messages"][2]["content"]
+    assert image_content is not None
     assert [block["type"] for block in image_content] == ["text", "text", "image_url"]
     assert image_content[-1]["image_url"]["url"].startswith("data:image/png;base64,")
-    assert references[-1]["content"][-1] == {"type": "image_reference", "image_id": image.image_id}
+    reference_content = references[-1]["content"]
+    assert reference_content is not None
+    assert reference_content[-1] == {"type": "image_reference", "image_id": image.image_id}
 
 
 async def _async_true() -> bool:

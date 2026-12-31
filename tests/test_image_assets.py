@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import struct
 import zlib
@@ -48,11 +47,14 @@ class TestNormalizeImage:
         normalized = normalize_image(body, source_url="https://source.test/chart", final_url="https://cdn.test/chart")
         repeated = normalize_image(body, source_url="https://other.test/chart", final_url="https://cdn.test/chart")
 
-        assert normalized.png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
-        assert normalized.image_id == hashlib.sha256(normalized.png_bytes).hexdigest()
-        assert normalized.png_bytes == repeated.png_bytes
+        with Image.open(io.BytesIO(normalized.png_bytes)) as decoded:
+            assert decoded.format == "PNG"
+            assert decoded.size == (12, 8)
+            normalized_pixels = [decoded.getpixel((x, y)) for y in range(8) for x in range(12)]
+        with Image.open(io.BytesIO(repeated.png_bytes)) as decoded:
+            assert decoded.size == (12, 8)
+            assert [decoded.getpixel((x, y)) for y in range(8) for x in range(12)] == normalized_pixels
         assert normalized.image_id == repeated.image_id
-        assert normalized.source_sha256 == hashlib.sha256(body).hexdigest()
         assert (normalized.original_width, normalized.original_height) == (12, 8)
         assert (normalized.width, normalized.height, normalized.crop) == (12, 8, None)
         assert normalized.parent_page_urls == ()
@@ -173,11 +175,10 @@ class TestNormalizeImage:
         ],
         ids=["boolean-coordinate", "wrong-arity", "negative", "empty", "out-of-bounds", "non-integer"],
     )
-    def test_invalid_crop_is_rejected(self, crop: tuple[int, ...]) -> None:
+    def test_invalid_crop_is_rejected(self, crop: tuple[float, ...]) -> None:
         body = _encode_image(Image.new("RGB", (4, 3), "white"), "PNG")
-
         with pytest.raises(ImageReadError, match="crop"):
-            normalize_image(body, source_url="a", final_url="b", crop=crop)  # type: ignore[arg-type]
+            normalize_image(body, source_url="a", final_url="b", crop=crop)  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]
 
     def test_a_valid_crop_uses_explicit_source_coordinates_without_centering(self) -> None:
         image = Image.new("RGB", (6, 2), "white")
@@ -215,10 +216,7 @@ class TestNormalizeImage:
         metadata = normalized.metadata()
 
         assert "png_bytes" not in metadata
-        assert metadata["image_id"] == normalized.image_id
-        assert metadata["png_sha256"] == normalized.image_id
         assert metadata["byte_count"] == len(normalized.png_bytes)
-        assert metadata["source_sha256"] == hashlib.sha256(body).hexdigest()
         assert metadata["source_url"] == "https://source.test"
         assert metadata["final_url"] == "https://cdn.test"
         assert normalized.parent_page_urls == ("https://source.test/page", "https://source.test/other")

@@ -38,9 +38,10 @@ from metaculus_bot.constants import (
     env_flag_enabled,
 )
 from metaculus_bot.research import fetch_markers, resolution_datawrapper, resolution_presentation
-from metaculus_bot.research.fetch_ladder import classify, context, guard, ladder, policy
+from metaculus_bot.research.fetch_ladder import classify, context, guard, ladder, policy, run_cache
 from metaculus_bot.research.fetch_ladder.policy import LADDER_CALLER_RESOLUTION_SOURCE
 from metaculus_bot.research.http_fetch import DatawrapperChartRef, datawrapper_live_data_url, host_semaphores
+from metaculus_bot.research.known_api import backends, wiring
 from metaculus_bot.research.provider_diagnostics import record_provider_detail
 from metaculus_bot.research.providers import ResearchCallable
 from metaculus_bot.research.raw_log import record_raw_research
@@ -60,6 +61,8 @@ from metaculus_bot.research.resolution_url_scan import (
 )
 
 logger = logging.getLogger(__name__)
+
+
 # ---------------------------------------------------------------------------
 # Pure helpers — no I/O
 # ---------------------------------------------------------------------------
@@ -142,6 +145,24 @@ async def _fetch_datawrapper_dataset(
             )
 
 
+async def _fetch_datawrapper_datasets_in_order(
+    session: Any,
+    picks: list[tuple[int, DatawrapperChartRef]],
+    page_results: list[FetchResult],
+    host_sems: dict[str, asyncio.Semaphore],
+) -> list[FetchResult]:
+    """Fetch selected chart datasets in document order.
+
+    Each chart uses the same CDN host, and its host semaphore already serializes the
+    requests. Awaiting each preflight and fetch in turn prevents a slower DNS check
+    from letting a later chart overtake the hero chart.
+    """
+    results: list[FetchResult] = []
+    for idx, chart in picks:
+        results.append(await _fetch_datawrapper_dataset(session, chart, page_results[idx].url, host_sems))
+    return results
+
+
 async def fetch_resolution_sources(
     urls: list[str], *, query: str = "", fast_path: bool = False, fetch_policy: policy.LadderPolicy | None = None
 ) -> list[FetchResult]:
@@ -174,23 +195,16 @@ async def fetch_resolution_sources(
     already succeeded when it fires, so a question that loses the queue can lose every
     page it had already fetched rather than just the contended one (reproduced; the
     archived tail says 3 of 23 all-fail fetches ran the full per-request timeout). The
-    acquire wait itself is deliberately unbounded — see FUTURE.md item 5, where both
+    acquire wait itself is deliberately unbounded — see backlog task-14 "The 45 s resolution-source wall discards pages that already succeeded", where both
     remedies (partial harvest, or a budget-bounded wait) are the operator's call.
 
     Teardown race guard (F5): the outer factory wraps this call in
     ``asyncio.wait_for``. When the wall-clock timeout fires, wait_for cancels
-    this coroutine — but if a gather is still in flight we'd exit the
-    ``async with session`` block while children are mid-request, and aiohttp
-    would then close their transports out from under them (surfacing as
-    scary tracebacks in logs, and in extreme cases resource-warning fires
-    on connections that never got cleaned up). We use explicit Task objects
-    — pages and datasets alike — so we can cancel + drain them in a
-    ``finally`` before the session closes.
+    this coroutine. Page fetches run as explicit tasks and are canceled and
+    drained in ``finally`` before the session closes. The ordered Datawrapper
+    hop is awaited directly, so cancellation reaches its active fetch before
+    the same session closes.
     """
-    # backends imports market_retrieval settlement helpers, which import this module's public URL
-    # extractor. Keep the known-API wiring at the call boundary to break that genuine cycle.
-    from metaculus_bot.research.known_api import backends, wiring  # noqa: PLC0415  # real circular import
-
     host_sems = host_semaphores()
     tasks: list[asyncio.Task[FetchResult]] = []
     started = time.monotonic()
@@ -260,17 +274,12 @@ async def fetch_resolution_sources(
                     len(page_results),
                 )
                 return page_results
-            dataset_tasks = [
-                asyncio.create_task(_fetch_datawrapper_dataset(session, chart, page_results[idx].url, host_sems))
-                for idx, chart in picks
-            ]
-            tasks.extend(dataset_tasks)
+            dataset_results: list[FetchResult] = []
             try:
-                dataset_results = list(
-                    await asyncio.wait_for(
-                        asyncio.gather(*dataset_tasks, return_exceptions=False), timeout=hop_budget_s
+                async with asyncio.timeout(hop_budget_s):
+                    dataset_results = await _fetch_datawrapper_datasets_in_order(
+                        session, picks, page_results, host_sems
                     )
-                )
             except TimeoutError:
                 logger.warning(
                     "resolution_source: datawrapper hop timed out after %.1fs; serving %d Tier-1 "
@@ -555,10 +564,21 @@ def resolution_source_provider(is_benchmarking: bool = False, *, fast_path: bool
         # Per-URL outcome map for the diagnostics block: even when the provider
         # returns a non-empty notice (all URLs failed → status `ok`), this surfaces
         # WHICH sources were lost so the block doesn't read as fully healthy.
+        image_urls = [
+            r.url
+            for r in cited
+            if (r.status == "success" or r.status_reason == "image_reader_failed")
+            and run_cache.image_source_for(r.url) is not None
+        ]
         record_provider_detail(
             qid,
             "resolution_source",
-            {"sources": _fetch_result_sources(results), "counts": _rung_counts(results)},
+            {
+                "sources": _fetch_result_sources(results),
+                "counts": _rung_counts(results),
+                "image_urls": image_urls,
+                "fetched_urls": [r.url for r in results if r.status == "success"],
+            },
         )
         return resolution_presentation.format_resolution_sections(results, datetime.now(UTC))
 

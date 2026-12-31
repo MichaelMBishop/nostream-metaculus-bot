@@ -217,14 +217,16 @@ class TestPipelineHook:
 
 @pytest.mark.usefixtures("blend_on")
 class TestProductionPathPublishesTheBlend:
-    """The production strategy (CONDITIONAL_STACKING, stacking off) publishes the blend on every median path."""
+    """The production strategy (CONDITIONAL_STACKING, stacking off) publishes the blend on every base-combine path."""
 
     def test_binary_base_combine(self) -> None:
         combined = _pipeline().base_combine(cast("list[PredictionTypes]", _OUTLIER_MEMBERS), _binary_question())
         assert combined == pytest.approx(_OUTLIER_BLEND)
 
-    def test_binary_median_fallback(self) -> None:
-        combined = _pipeline()._median_fallback(cast("list[PredictionTypes]", _OUTLIER_MEMBERS), _binary_question())
+    def test_binary_base_combine_fallback(self) -> None:
+        combined = _pipeline()._base_combine_fallback(
+            cast("list[PredictionTypes]", _OUTLIER_MEMBERS), _binary_question()
+        )
         assert combined == pytest.approx(_OUTLIER_BLEND)
 
     def test_mc_base_combine(self) -> None:

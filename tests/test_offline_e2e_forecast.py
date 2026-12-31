@@ -2,7 +2,7 @@
 
 Binary, numeric and MC each run the whole ``forecast_questions`` pipeline offline, driving the
 REAL code paths of every external dependency on the forecast critical path (research, forecaster
-fan-out, aggregation, gap-fill v1 and v2) and stubbing ONLY the outermost network boundary, the
+fan-out, aggregation, agentic research) and stubbing ONLY the outermost network boundary, the
 socket-opening client call. That is what caught the litellm 1.92 ``tools=`` crash, which fired
 only when the real call executed and which the agentic v2 loop then soft-failed to "".
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -42,15 +43,18 @@ from metaculus_bot.aggregation_strategies import AggregationStrategy
 from metaculus_bot.llm_configs import (
     DISAGREEMENT_ANALYZER_LLM,
     FORECASTER_LLMS,
+    OPUS_FORECASTER,
     PARSER_LLM,
     RESEARCHER_LLM,
     STACKER_LLM,
     SUMMARIZER_LLM,
+    forecaster_role,
 )
 from metaculus_bot.research import gemini_search, prediction_market
 from metaculus_bot.research import providers as research_providers
 from metaculus_bot.research.agentic import llm as agentic_llm
 from metaculus_bot.research.fetch_ladder import guard
+from metaculus_bot.research.persistence import ResearchPersistenceWriter
 
 _NOW = datetime.now(UTC)
 _OPEN = _NOW - timedelta(days=30)
@@ -136,22 +140,6 @@ def _canned_ranking(prompt: str) -> str:
     return json.dumps(picks)
 
 
-# gap-fill v1 analyzer: a single-gap JSON payload, graded to pass triage so the resolver path runs.
-_CANNED_GAP_ANALYZER = json.dumps(
-    {
-        "gaps": [
-            {
-                "gap": "Latest BLS release date",
-                "why_matters": "Anchors the level",
-                "search_query": "BLS release",
-                "answerable_now": True,
-                "already_in_first_pass": False,
-                "same_need_as": None,
-            }
-        ]
-    }
-)
-
 # Providers that MUST report `ok` in the diagnostics block for these questions.
 _REQUIRED_OK_PROVIDERS = frozenset({"asknews", "native_search", "gemini_search", "resolution_source"})
 
@@ -181,7 +169,7 @@ def _route_general_llm(kwargs: dict[str, Any]) -> str:
 
     Routes on prompt content. The base forecaster prompts embed a
     'STRUCTURED FORECAST' block schema and a per-type cue (percentiles / options
-    line); the summarizer/native-search/gap-fill-analyzer calls carry their own
+    line); the summarizer/native-search calls carry their own
     distinctive text. Order matters — most-specific first: the forecaster branch is checked
     before the summarizer signal because the base MC and numeric prompts also contain
     "Intelligence Briefing", and the prediction-market ranker before the generic branches because
@@ -208,15 +196,11 @@ def _route_general_llm(kwargs: dict[str, Any]) -> str:
     if "You are writing search queries to find prediction markets" in text:
         return _CANNED_QUERY_AUTHOR
 
-    # gap-fill v1 analyzer: asks for a JSON {"gaps": [...]} list.
-    if "research-quality auditor" in lower or '"gaps"' in text:
-        return _CANNED_GAP_ANALYZER
-
     # AskNews summarizer: builds an "intelligence briefing" from raw <research>.
     if "intelligence briefing" in lower or "<research>" in lower:
         return _CANNED_SUMMARY_PROSE
 
-    # Native / targeted web search, the gap-fill resolver and the perplexity fallback: no block.
+    # Native / targeted web search: no block.
     return _CANNED_NATIVE_SEARCH_PROSE
 
 
@@ -230,8 +214,8 @@ def _install_llm_router(monkeypatch: pytest.MonkeyPatch) -> None:
     ``mock_response`` (and, for the tools path, ``mock_tool_calls``) added, so all real litellm
     import/transform/tools-gated code executes while the network is short-circuited.
 
-    The agentic driver needs a tool-call-shaped response, and the scripted turns
-    (set_research_plan, then conclude) run its loop end to end without any external tool call
+    The agentic driver needs a tool-call-shaped response. The scripted turns
+    record a private estimate, fetch a stubbed page and report,
     while still driving the real ``tools=`` path on every step. ``drop_params`` must be True for
     the agentic wrapper's OpenRouter reasoning_effort handling: in prod a GeneralLlm invoke sets it
     globally, so setting it here keeps the agentic path deterministic even if it runs first.
@@ -241,10 +225,13 @@ def _install_llm_router(monkeypatch: pytest.MonkeyPatch) -> None:
     async def general_llm_router(**kwargs: Any) -> Any:
         return await real_acompletion(**kwargs, mock_response=_route_general_llm(kwargs))
 
-    # The scripted driver turns: set_research_plan first, then conclude.
     agentic_state = {"step": 0}
 
     async def agentic_router(**kwargs: Any) -> Any:
+        if agentic_llm.call_role.get() == forecaster_role(OPUS_FORECASTER.model):
+            return await real_acompletion(
+                **kwargs, mock_response=_route_general_llm({"messages": kwargs["messages"][-1:]})
+            )
         if kwargs.get("tools"):
             step = agentic_state["step"]
             agentic_state["step"] += 1
@@ -254,40 +241,29 @@ def _install_llm_router(monkeypatch: pytest.MonkeyPatch) -> None:
                         "id": "plan0",
                         "type": "function",
                         "function": {
-                            "name": "set_research_plan",
-                            "arguments": json.dumps(
-                                {"gaps": [{"id": "g1", "question": "Latest authoritative measurement?"}]}
-                            ),
+                            "name": "private_forecast",
+                            "arguments": json.dumps({"question_type": "binary", "posterior_prob": 0.3712}),
                         },
+                    }
+                ]
+            elif step == 1:
+                mock_tool_calls = [
+                    {
+                        "id": "fetch0",
+                        "type": "function",
+                        "function": {"name": "fetch", "arguments": json.dumps({"url": _RESOLUTION_URL})},
                     }
                 ]
             else:
-                mock_tool_calls = [
-                    {
-                        "id": "done0",
-                        "type": "function",
-                        "function": {
-                            "name": "conclude",
-                            "arguments": json.dumps(
-                                {
-                                    "gap_accounting": [
-                                        {
-                                            "gap_id": "g1",
-                                            "actions_taken": "briefing already covers it",
-                                            "status": "resolved",
-                                        }
-                                    ]
-                                }
-                            ),
-                        },
-                    }
-                ]
+                return await real_acompletion(
+                    **kwargs, mock_response="The source reported the April unemployment rate at 4.1 percent."
+                )
             return await real_acompletion(
                 **kwargs,
                 mock_response="driving the agentic loop",
                 mock_tool_calls=mock_tool_calls,
             )
-        # The ghost phase calls with tools=None, and _summarize_ghost parses a plain block.
+        # The model returns a structured forecast block.
         return await real_acompletion(**kwargs, mock_response=_CANNED_BINARY)
 
     monkeypatch.setattr(ft_general_llm, "acompletion", general_llm_router)
@@ -400,7 +376,10 @@ _RESOLUTION_HTML = (
     b"rate at 4.1 percent for April 2026, unchanged from the prior month. Nonfarm "
     b"payroll employment rose by 175,000. The labor force participation rate held at "
     b"62.7 percent. Analysts had expected a reading near 4.2 percent, so the print was "
-    b"modestly stronger than consensus. Wage growth cooled slightly year over year.</p>"
+    b"modestly stronger than consensus. Wage growth cooled slightly year over year. "
+    b"The agency reported that household employment and the number of unemployed people "
+    b"changed little over the month, while the participation rate and employment to population "
+    b"ratio were also little changed. The figures describe the April survey reference period.</p>"
     b"</article></body></html>"
 )
 
@@ -525,6 +504,8 @@ class _FakeHttpSession:
         self.closed = False
 
     def get(self, url: str, **_kwargs: Any) -> _FakeHttpResponse:
+        if self.closed:
+            raise RuntimeError("Session is closed")
         low = url.lower()
         if "example.gov" in low or "example.com" in low:
             return _FakeHttpResponse(200, body=_RESOLUTION_HTML, content_type="text/html; charset=utf-8")
@@ -620,7 +601,6 @@ def _install_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "NATIVE_SEARCH_ENABLED",
         "GEMINI_SEARCH_ENABLED",
         "FINANCIAL_DATA_ENABLED",
-        "GAP_FILL_ENABLED",
         "GAP_FILL_V2_ENABLED",
         "PREDICTION_MARKETS_ENABLED",
         "RESOLUTION_SOURCE_ENABLED",
@@ -638,7 +618,7 @@ def _install_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "dummy-openrouter")
 
 
-def _make_bot() -> TemplateForecaster:
+def _make_bot(research_sink: Any | None = None) -> TemplateForecaster:
     """Build the REAL production ensemble (llm_configs singletons), stacking-strategy
     CONDITIONAL_STACKING (the code default), min_forecasters=1, is_benchmarking=False.
 
@@ -662,6 +642,7 @@ def _make_bot() -> TemplateForecaster:
         llms=llms,
         is_benchmarking=False,
         min_forecasters_to_publish=1,
+        research_sink=research_sink,
     )
 
 
@@ -734,8 +715,11 @@ class TestOfflineE2EForecast:
 
     @pytest.mark.asyncio
     @pytest.mark.e2e
-    async def test_binary_full_pipeline_offline(self, offline_pipeline: None, caplog: pytest.LogCaptureFixture) -> None:
-        bot = _make_bot()
+    async def test_binary_full_pipeline_offline(
+        self, offline_pipeline: None, caplog: pytest.LogCaptureFixture, tmp_path: Path
+    ) -> None:
+        writer = ResearchPersistenceWriter("offline", "metaculus", "test", "offline")
+        bot = _make_bot(research_sink=writer.record)
         with caplog.at_level("INFO"):
             reports = await bot.forecast_questions([_binary_question()])
 
@@ -746,6 +730,23 @@ class TestOfflineE2EForecast:
         assert isinstance(prediction, float)
         # Binary clamp is [0.02, 0.98]; median-of-3 identical 0.22 blocks = 0.22.
         assert 0.02 <= prediction <= 0.98
+
+        saved = writer.flush(output_dir=str(tmp_path))
+        assert saved is not None
+        archived = json.loads(saved.read_text().splitlines()[0])
+        session = archived["gap_fill_v2"]
+        assert session["telemetry"]["pre_forecast"] == "recorded"
+        assert session["telemetry"]["stop_reason"] == "report"
+        delivered = next(m for m in session["transcript"] if m.get("tool_call_id") == "fetch0")
+        assert "4.1 percent for April 2026" in delivered["content"]
+        assert _RESOLUTION_URL in str(session["transcript"])
+        assert any(
+            "Will the US unemployment rate exceed 5%" in str(message.get("content"))
+            for message in archived["gap_fill_v2"]["transcript"]
+            if message.get("role") == "user"
+        )
+        assert "0.3712" not in report.explanation
+        assert "The source reported the April unemployment rate" in report.explanation
 
         _assert_pipeline_ran(caplog, bot, expect_qtype="binary")
 
@@ -802,6 +803,8 @@ def _assert_pipeline_ran(caplog: pytest.LogCaptureFixture, bot: TemplateForecast
 
     messages = [rec.getMessage() for rec in caplog.records]
     text = "\n".join(messages)
+    assert "Continuation forecast failed" not in text
+    assert "forecast_method=continuation" in text
 
     # Forecaster value-extraction landed on rung 1 for the expected question type.
     extraction_lines = [m for m in messages if "EXTRACTION_RUNG:" in m]
@@ -811,27 +814,17 @@ def _assert_pipeline_ran(caplog: pytest.LogCaptureFixture, bot: TemplateForecast
     )
 
     # Gap-fill v2 executed and did not crash (the fastapi tripwire).
-    v2_lines = [m for m in messages if "GAP_FILL_V2:" in m]
-    assert v2_lines, "no GAP_FILL_V2 marker — the agentic v2 loop never ran"
+    v2_lines = [m for m in messages if "RESEARCH_SESSION:" in m]
+    assert v2_lines, "no RESEARCH_SESSION marker — the agentic v2 loop never ran"
     clean_v2_lines = [m for m in v2_lines if "error=None" in m]
     assert clean_v2_lines, f"gap-fill v2 crashed (fastapi-class bug?): {v2_lines}"
     # tool_calls=0 with error=None reads like a healthy run, so require >=1; (?<!dup_) dodges dup_.
     tool_call_counts = [
         int(match.group(1)) for m in clean_v2_lines if (match := re.search(r"(?<!dup_)tool_calls=(\d+)", m))
     ]
-    assert tool_call_counts, f"GAP_FILL_V2 marker has no tool_calls= field: {clean_v2_lines}"
+    assert tool_call_counts, f"RESEARCH_SESSION marker has no tool_calls= field: {clean_v2_lines}"
     assert any(n > 0 for n in tool_call_counts), (
         f"gap-fill v2 ran but issued no tool calls (tool_calls=0) — driver stopped sending tools: {clean_v2_lines}"
-    )
-
-    # Gap-fill v1 graded its gap, kept it, and the resolved section reached the research bundle.
-    triage_lines = [m for m in messages if "GAP_FILL_V1_TRIAGE:" in m]
-    assert triage_lines, "no GAP_FILL_V1_TRIAGE marker — the gap-fill v1 analyzer/triage never ran"
-    assert any("listed=1 kept=1" in m for m in triage_lines), (
-        f"gap-fill v1 triage dropped the canned gap (expected listed=1 kept=1): {triage_lines}"
-    )
-    assert "### Gap 1: Latest BLS release date" in text, (
-        f"gap-fill v1 kept its gap but no resolved gap section reached the research bundle:\n{text}"
     )
 
     # The stubbed providers ran end to end: every required one `ok`, and none `errored`.

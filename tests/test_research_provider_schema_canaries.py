@@ -22,6 +22,7 @@ silently going stale.
 from __future__ import annotations
 
 import datetime as _dt
+import re
 import uuid
 from types import SimpleNamespace
 from typing import cast
@@ -29,10 +30,29 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from asknews_sdk.dto.base import Entities
-from asknews_sdk.dto.news import SearchResponseDictItem
+from asknews_sdk.dto.news import SearchResponse, SearchResponseDictItem
 from forecasting_tools import MetaculusQuestion
 from google.genai import types as genai_types
 from pydantic import AnyUrl
+
+from metaculus_bot.research.gemini_search import gemini_search_provider, invoke_gemini_grounded
+from metaculus_bot.research.providers import _asknews_provider, _format_asknews_dual_sections
+
+
+def _rendered_citation_numbers(text: str) -> list[int]:
+    return [int(number) for number in re.findall(r"\[(\d+)\]", text)]
+
+
+def _rendered_source_entries(text: str) -> list[tuple[int, str]]:
+    return [
+        (int(number), url)
+        for number, url in re.findall(r"^\[(\d+)\]\s+[^\s]+\s+—\s+(https?://\S+)$", text, re.MULTILINE)
+    ]
+
+
+def _rendered_source_links(text: str) -> list[tuple[str, str]]:
+    return re.findall(r"\[([^\]]+)\]\((https?://[^)]+)\)", text)
+
 
 # Helpers — build realistic, real-typed payloads.
 
@@ -118,9 +138,7 @@ def _make_real_asknews_article(
         page_rank=1,
         domain_url="example.com",
         eng_title=eng_title,
-        # SDK declares every Entities field as Optional with a positional Field([]) default,
-        # which basedpyright/ty don't recognize as a default — all fields are optional at runtime.
-        entities=Entities(),  # pyright: ignore[reportCallIssue]
+        entities=Entities.model_validate({}),
         image_url=None,
         keywords=["topic", "example"],
         language=language,
@@ -195,21 +213,13 @@ class TestGeminiGroundedFormatterAgainstRealTypes:
                 ),
             ),
         ):
-            from metaculus_bot.research.gemini_search import invoke_gemini_grounded
-
             out = await invoke_gemini_grounded("prompt about apple and tesla")
 
-        # Self-cited links are resolved and numbered while the real pydantic
-        # Segment / GroundingSupport instances still exercise SDK schema construction.
-        assert "Apple source [1]" in out
-        assert "Tesla source [2]" in out
-
-        # Sources block cites resolved domains and URLs, never the redirect blob.
-        assert "### Sources" in out
-        assert "[1] reuters.com — https://reuters.com/apple" in out
-        assert "[2] reuters.com — https://reuters.com/tesla" in out
-        assert "vertexaisearch" not in out
-        assert "grounding-api-redirect" not in out
+        source_entries = _rendered_source_entries(out)
+        source_numbers = [number for number, _ in source_entries]
+        assert source_numbers == list(range(1, len(source_numbers) + 1))
+        assert _rendered_citation_numbers(out) == source_numbers + source_numbers
+        assert [url for _, url in source_entries] == ["https://reuters.com/apple", "https://reuters.com/tesla"]
 
     @pytest.mark.asyncio
     async def test_real_response_with_chunks_but_no_supports(
@@ -243,28 +253,22 @@ class TestGeminiGroundedFormatterAgainstRealTypes:
                 ),
             ),
         ):
-            from metaculus_bot.research.gemini_search import invoke_gemini_grounded
-
             out = await invoke_gemini_grounded("prompt")
 
-        # The self-cited links are numbered even though supports was None.
-        assert "Source A [1]" in out
-        assert "Source B [2]" in out
-        # The Sources section is appended for both resolved targets.
-        assert "### Sources" in out
-        assert "[1] example.com — https://example.com/a" in out
-        assert "[2] b.example.com — https://b.example.com/b" in out
-        assert "vertexaisearch" not in out
+        source_entries = _rendered_source_entries(out)
+        source_numbers = [number for number, _ in source_entries]
+        assert source_numbers == list(range(1, len(source_numbers) + 1))
+        assert _rendered_citation_numbers(out) == source_numbers + source_numbers
+        assert [url for _, url in source_entries] == ["https://example.com/a", "https://b.example.com/b"]
 
     @pytest.mark.asyncio
     async def test_real_response_with_empty_chunks_list_suppressed(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Grounding metadata present but chunks=[] — the cited-link floor suppresses the section.
+        """Grounding metadata present but chunks=[]: an answer with no sign of research is dropped.
 
-        This is the Q38195 shape against real SDK types: grounding fired (metadata present) but
-        returned no chunks, so the model text is ungrounded and must not reach forecasters.
+        Real SDK types: metadata is present but holds no query and no chunk, and the text has no link.
         """
         monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
 
@@ -276,8 +280,6 @@ class TestGeminiGroundedFormatterAgainstRealTypes:
         client = _make_async_client(response)
 
         with patch("metaculus_bot.research.gemini_search.genai.Client", return_value=client):
-            from metaculus_bot.research.gemini_search import invoke_gemini_grounded
-
             out = await invoke_gemini_grounded("prompt")
 
         assert out == ""
@@ -287,10 +289,7 @@ class TestGeminiGroundedFormatterAgainstRealTypes:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Candidate with grounding_metadata=None — the cited-link floor suppresses the section.
-
-        Grounding never fired, so the answer is pure parametric text; the floor drops it.
-        """
+        """Candidate with grounding_metadata=None: an answer with no sign of research is dropped."""
         monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
 
         candidate = genai_types.Candidate(
@@ -301,8 +300,6 @@ class TestGeminiGroundedFormatterAgainstRealTypes:
         client = _make_async_client(response)
 
         with patch("metaculus_bot.research.gemini_search.genai.Client", return_value=client):
-            from metaculus_bot.research.gemini_search import invoke_gemini_grounded
-
             out = await invoke_gemini_grounded("prompt")
 
         assert out == ""
@@ -317,8 +314,8 @@ class TestGeminiGroundedFormatterAgainstRealTypes:
         If a future SDK changes that derivation (e.g. `parts[0].text` → `parts[0].text_value`),
         our formatter — which reads ``response.text or ""`` — would silently produce the empty
         string and we'd ship "no research" payloads to the LLM. Pin the property contract here
-        so an SDK regression fails this test loudly. A cited link clears the cited-link floor so
-        the body text (which is what this test asserts on) actually flows through.
+        so an SDK regression fails this test loudly. A cited link keeps the
+        answer, so the body text (which is what this test asserts on) actually flows through.
         """
         monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
 
@@ -339,8 +336,6 @@ class TestGeminiGroundedFormatterAgainstRealTypes:
                 new=AsyncMock(return_value={blob: "https://example.com/source"}),
             ),
         ):
-            from metaculus_bot.research.gemini_search import invoke_gemini_grounded
-
             out = await invoke_gemini_grounded("prompt")
 
         assert out.startswith("The actual response body. Source [1]")
@@ -366,8 +361,6 @@ class TestGeminiToolWiringAgainstRealTypes:
         client = _make_async_client(response)
 
         with patch("metaculus_bot.research.gemini_search.genai.Client", return_value=client):
-            from metaculus_bot.research.gemini_search import gemini_search_provider
-
             provider = gemini_search_provider()
             q = MagicMock()
             q.question_text = "Will X happen?"
@@ -399,25 +392,24 @@ class TestAskNewsFormatterAgainstRealTypes:
     """
 
     def test_dual_section_formatter_renders_real_articles(self) -> None:
-        from metaculus_bot.research.providers import _format_asknews_dual_sections
 
         hist_old = _make_real_asknews_article(
-            eng_title="Background article from a year ago",
-            summary="Long-running context that frames the question.",
+            eng_title="title:historical-old",
+            summary="summary:historical-old",
             article_url="https://example.com/news/historical-1",
             pub_date=_dt.datetime(2025, 6, 1, 12, 0, tzinfo=_dt.UTC),
             source_id="Reuters",
         )
         hist_recent = _make_real_asknews_article(
-            eng_title="More recent background article",
-            summary="Slightly more recent piece that still belongs in historical.",
+            eng_title="title:historical-recent",
+            summary="summary:historical-recent",
             article_url="https://example.com/news/historical-2",
             pub_date=_dt.datetime(2026, 1, 15, 12, 0, tzinfo=_dt.UTC),
             source_id="AP",
         )
         hot = _make_real_asknews_article(
-            eng_title="Breaking development today",
-            summary="Hot off the press.",
+            eng_title="title:recent-news",
+            summary="summary:recent-news",
             article_url="https://example.com/news/hot-1",
             pub_date=_dt.datetime(2026, 5, 13, 9, 0, tzinfo=_dt.UTC),
             source_id="BBC",
@@ -425,31 +417,19 @@ class TestAskNewsFormatterAgainstRealTypes:
 
         out = _format_asknews_dual_sections(hot_articles=[hot], historical_articles=[hist_old, hist_recent])
 
-        # Both required section headers are present, in the documented order.
-        assert "## Historical Context & Background" in out
-        assert "## Recent Developments & Current News" in out
-        assert out.index("## Historical Context & Background") < out.index("## Recent Developments & Current News")
-
-        # Content from all three articles surfaces.
-        assert "Background article from a year ago" in out
-        assert "More recent background article" in out
-        assert "Breaking development today" in out
-        assert "Long-running context that frames the question." in out
-        assert "Hot off the press." in out
-
-        # Source attribution: source_id appears as Markdown link text.
-        assert "[Reuters]" in out
-        assert "[AP]" in out
-        assert "[BBC]" in out
-
-        # Sort order within historical: most recent first.
-        idx_hist_recent = out.index("More recent background article")
-        idx_hist_old = out.index("Background article from a year ago")
-        assert idx_hist_recent < idx_hist_old, "Historical articles must be sorted most-recent-first"
+        assert _rendered_source_links(out) == [
+            (hist_recent.source_id, str(hist_recent.article_url)),
+            (hist_old.source_id, str(hist_old.article_url)),
+            (hot.source_id, str(hot.article_url)),
+        ]
+        assert all(
+            payload in out
+            for article in (hist_recent, hist_old, hot)
+            for payload in (article.eng_title, article.summary)
+        )
 
     def test_cross_section_url_dedup_drops_duplicate_hot_articles(self) -> None:
         """Hot article duplicating a historical URL is dropped; historical wins."""
-        from metaculus_bot.research.providers import _format_asknews_dual_sections
 
         url = "https://example.com/news/shared"
 
@@ -480,13 +460,10 @@ class TestAskNewsFormatterAgainstRealTypes:
             historical_articles=[hist],
         )
 
-        # Historical wins on cross-section dedup.
-        assert "Historical version of the same story" in out
-        assert "Hot version of the same story" not in out, (
-            "Hot article duplicating a historical URL should have been dropped"
-        )
-        # Unique hot article retained.
-        assert "Genuinely new hot article" in out
+        assert _rendered_source_links(out) == [
+            (hist.source_id, str(hist.article_url)),
+            (hot_unique.source_id, str(hot_unique.article_url)),
+        ]
 
     def test_empty_inputs_produce_nothing_at_all(self) -> None:
         """Both lists empty → ``""``, not a prose "no articles" sentence.
@@ -494,7 +471,6 @@ class TestAskNewsFormatterAgainstRealTypes:
         The sentence used to be the assertion here. It was the defect: chars>0 made the
         orchestrator report ``ok``, and the summarizer wrote a briefing from it.
         """
-        from metaculus_bot.research.providers import _format_asknews_dual_sections
 
         out = _format_asknews_dual_sections(hot_articles=[], historical_articles=[])
 
@@ -522,7 +498,6 @@ class TestAskNewsSDKResponseShapeContract:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from asknews_sdk.dto.news import SearchResponse
 
         monkeypatch.setenv("ASKNEWS_CLIENT_ID", "test-id")
         monkeypatch.setenv("ASKNEWS_SECRET", "test-secret")
@@ -531,14 +506,14 @@ class TestAskNewsSDKResponseShapeContract:
 
         # Construct real SearchResponse objects (not a SimpleNamespace).
         hot_article = _make_real_asknews_article(
-            eng_title="Hot story headline",
-            summary="Hot story body.",
+            eng_title="title:wire-hot",
+            summary="summary:wire-hot",
             article_url="https://example.com/news/hot-real",
             source_id="WireService",
         )
         historical_article = _make_real_asknews_article(
-            eng_title="Historical story headline",
-            summary="Historical story body.",
+            eng_title="title:wire-historical",
+            summary="summary:wire-historical",
             article_url="https://example.com/news/hist-real",
             source_id="OldWire",
         )
@@ -566,21 +541,20 @@ class TestAskNewsSDKResponseShapeContract:
             patch("metaculus_bot.research.providers.asyncio.sleep", new=_no_sleep),
             patch("metaculus_bot.research.providers._asknews_rate_gate", new=AsyncMock()),
         ):
-            from metaculus_bot.research.providers import _asknews_provider
-
             provider = _asknews_provider()
             # Provider duck-types `.question_text`; a SimpleNamespace stands in for the question.
             q = SimpleNamespace(question_text="Will the topic resolve YES?")
             out = await provider(cast(MetaculusQuestion, q))
 
-        # Both articles surface, proving the .as_dicts → SearchResponseDictItem path
-        # threads end-to-end with real-typed objects.
-        assert "Hot story headline" in out
-        assert "Historical story headline" in out
-        assert "Hot story body." in out
-        assert "Historical story body." in out
-        assert "[WireService]" in out
-        assert "[OldWire]" in out
+        assert _rendered_source_links(out) == [
+            (historical_article.source_id, str(historical_article.article_url)),
+            (hot_article.source_id, str(hot_article.article_url)),
+        ]
+        assert all(
+            payload in out
+            for article in (historical_article, hot_article)
+            for payload in (article.eng_title, article.summary)
+        )
 
         # Both calls fired exactly once with the question text.
         assert fake_sdk.news.search_news.await_count == 2

@@ -85,6 +85,10 @@ id 5, `start_date` 2026-09-23T00:00:00Z, `forecasting_end_date` equal to `close_
 closing 2026-10-23T18:00Z; question submissions had not opened. The Preseason 2 reading above
 is kept as the record of the previous season. An unknown slug answers HTTP 400.
 
+Mantic extended Series 2. A re-read of the same endpoint on 2026-11-19 gave `forecasting_end_date`
+and `close_date` 2027-01-20T23:59:00Z, so `MANTIC_TOURNAMENT_END_DATE` moved to 2027-01-20 with the
+operator's approval, since the extra five weeks are paid, publishing Mantic runs.
+
 ### MANTIC_FETCH_QUESTION_CEILING
 
 The tournament fetch asks the framework for this many questions so that it walks offsets until an
@@ -99,10 +103,24 @@ batch releases.
 The bot's own account, `nostreambot-bot`, public at `/api/users/81/`. An unauthenticated read of
 that user has no `my_forecasts`, which is why the id is pinned here rather than discovered.
 
+### METACULUS_OUT_OF_RANGE_TAIL_FLOOR
+
+The least mass a published Metaculus numeric, discrete or date aggregate carries beyond each open
+bound (2%), enforced by the same code as the Mantic floor below, in `numeric/out_of_range_floor.py`.
+Since P1 and P99 joined the elicited percentiles (PR #53, 2026-07-11), a forecast with every
+percentile inside the range has carried exactly 1% beyond the bound. Raising a 1% tail to 2% costs
+about 1 spot-peer point per open side when the question resolves in range and gains about 35 when
+it escapes, so it breaks even at a 1.44% escape rate per side. Our history ran 1.3% to 3.7% depending
+on the period, and the offline replay over 334 Metaculus questions came out +33 overall (summer 2026
+-29, fall FutureEval +50). Adopted 2026-11-24 with the stated-tail prompt fields as a backstop, at
+the operator's call. Re-check at each residual round with escapes counted only on questions
+forecast after that date. Receipt: `scratch/trace_evals_2026-11-23/tail_mass_investigation.md` in
+the artifacts repo.
+
 ### MANTIC_OUT_OF_RANGE_TAIL_FLOOR
 
 The least mass a published Mantic numeric, discrete or date aggregate carries beyond each open
-bound, enforced in `numeric/out_of_range_floor.py`. Metaculus aggregates are untouched.
+bound, enforced in `numeric/out_of_range_floor.py`. Metaculus has its own, lower floor above.
 
 Mantic scores an out-of-range resolution against a fixed 0.05 reference, `50 * ln(mass / 0.05)`.
 Five percent there scores 0, while the structural 1% the pipeline publishes when every percentile
@@ -135,6 +153,13 @@ are data-contract tokens, since the research archive keys off the exact spelling
 never re-spell one. `question_platform.question_platform` reads one off a question's `page_url`
 host, and the research persistence writer stamps one on every archived record.
 
+### CROSS_POLLINATION_BENCH_HAIKU_MODEL, CROSS_POLLINATION_BENCH_SONNET_MODEL, CROSS_POLLINATION_BENCH_DEEPSEEK_MODEL, CROSS_POLLINATION_BENCH_GLM_MODEL
+
+The model slugs pinned for the offline cross-pollination experiment. They live here because
+`tests/test_model_name_locations.py` limits model ids to the constants and model configuration
+modules. The backtest model table (`metaculus_bot/backtest/models.py`) pins each slug to its first-party
+provider and gives them the labels `haiku`, `sonnet`, `deepseek` and `glm`.
+
 ### gemini_use_donated_openrouter_key
 
 Whether OpenRouter Gemini calls route through the Metaculus-donated key. The default is True:
@@ -143,13 +168,15 @@ after Metaculus raised the Google rate limits on 2026-06-16, the donated OpenRou
 `gemini-3.1-flash-lite` succeed on the donated key, verified by live call in that session. Setting
 the env var to a false-y value ("false", "0", "no") forces personal-key-only routing.
 
-The known exception is `gemini-3.1-pro-preview`, our forecaster slot, which is pinned to the
-personal key rather than merely falling back to it. It sits on the
+The known exceptions are `gemini-3.1-pro-preview`, `gemini-4-argon` (the Google forecaster until the slot was removed on
+2026-12-06) and `gemini-4-carbon` (Carbon by analogy with Argon, unprobed on the donated key; the forecaster only on 2026-11-13/14), pinned to the
+personal key rather than merely falling back to it. They sit on the
 `DONATED_KEY_BLOCKED_GOOGLE_MODELS` blocklist in `fallback_openrouter`, so
-`should_route_via_donated_key` returns False for it even when this toggle is True: no donated
+`should_route_via_donated_key` returns False for them even when this toggle is True: no donated
 attempt, no 429, and no personal-key-fallback-counter bump, which would otherwise redden CI on
-every question. That model 429s on the donated key because it routes through a free-tier Google AI
-Studio BYOK key with no Pro free tier (quota 0). This is a temporary workaround pending the
+every question. These models return 429 on the donated key because they route through a free-tier Google AI
+Studio BYOK key with quota 0; the Argon failure was confirmed by a donated-key-only call on 2026-10-13.
+This is a temporary workaround pending the
 Metaculus-side BYOK fix; see the `TODO(gemini-3.1-pro-donated)` tag on that constant.
 
 The value is read at call time rather than at import, so a workflow env change takes effect without
@@ -220,32 +247,29 @@ on the wall clock.
 
 ### DEFAULT_MAX_CONCURRENT_RESEARCH
 
-Concurrency ceiling for research providers such as AskNews and Exa. Deliberately conservative for
-AskNews; adjust after observing rate limits.
-
-### BENCHMARK_BATCH_SIZE
-
-Default batch size for benchmarking runs, kept modest to balance concurrency against provider rate
-limits.
+Per-run concurrency ceiling for the parallel research providers. This is separate from AskNews's
+process-wide rate and concurrency limits, which are configured deliberately conservatively and
+adjusted after observing rate limits.
 
 ### FORECASTS_SECTION_CHAR_LIMIT, RESEARCH_SECTION_CHAR_LIMIT, SUMMARY_SECTION_CHAR_LIMIT, COMMENT_CHAR_LIMIT
 
-Metaculus comment safety limits. The published comment has three top-level sections
-(`# SUMMARY`, `# RESEARCH`, `# FORECASTS`), each trimmed to its own budget before assembly, in
-`comment.trimming.trim_section`.
+The three section constants constrain explicit standalone calls to
+`comment.trimming.trim_section`. Published comments preserve the complete rendered sections until
+the framework has assembled metadata and the bot has appended disclosure markers. The final
+`COMMENT_CHAR_LIMIT` is 149,999 characters and is applied once to that complete comment.
 
-FORECASTS, which holds the per-model rationales and the fenced JSON forecast blocks, gets the
-largest share because it carries the per-model attribution the residual pipeline parses. RESEARCH is
-a lossy fallback-archive re-print. SUMMARY holds the parser-critical bullets and is sized well above
-any realistic bullet block so it never clips them.
-
-The three caps sum below `COMMENT_CHAR_LIMIT`, and `trim_comment` shrinks RESEARCH first, never
-bullets or rationales, if the assembled comment plus framework overhead still overflows.
+On overflow, the allocator trims whole research paragraphs first, summary prose after the parser
+boundary next, and rationale bodies only when required. It preserves model attribution and fenced
+JSON forecast blocks while they fit. If those blocks cannot fit, the bounded incomplete-comment
+fallback keeps the final prediction and disclosures and marks missing rationale detail as unknown. Its
+last rendering drops the disclosures too when they alone exceed the limit, so the result always fits.
 
 ### RESEARCH_PROVIDER_ENV
 
-Optional environment variable that forces research provider selection. Accepted values, case
-insensitive: "auto", "asknews", "exa", "perplexity", "openrouter".
+Optional environment variable that selects the primary research provider. Accepted values, case
+insensitive: "auto", "asknews", "none". Auto uses AskNews when its credentials are configured;
+asknews requires those credentials; none skips the primary even when credentials are present.
+Unsupported values behave like auto. Exa is reserved for the agentic gap-fill v2 search tool.
 
 ### TEST_QUESTIONS_OVERRIDE_ENV
 
@@ -272,6 +296,13 @@ Default on; a Mantic run sets it false and fails shut at startup if it is not, s
 AskNews provider safety limits, global across all bots in the process. The defaults are
 conservative for pro plans, which allow 1 RPS sustained, 5 RPS burst and 5 concurrency: the
 sustained rate here is 0.8 RPS, well below the 1 RPS sustained limit.
+
+### ASKNEWS_OUT_OF_CREDITS_CODE
+
+AskNews answers `APIError: 402001 - Your wallet balance is depleted` once the monthly wallet is empty (seen in every
+question of smoke run 47547060644, 2026-12-05). The operator treats it as expected: the wallet resets monthly. The first
+such error logs `ASKNEWS_OUT_OF_CREDITS` and disables AskNews for the rest of the process; it is an expected note in
+the run status, never a degradation.
 
 ### ASKNEWS_WALL_TIMEOUT
 
@@ -386,11 +417,11 @@ A floor on the published binary probability when exactly one forecaster survived
 `apply_thin_publish_floor` in `post_processing.py` and wired into
 `AggregationPipeline.base_combine` on the "single_forecaster" skip reason.
 
-This is a mechanism rather than a fit. The median of an intact ensemble absorbs a member's extreme
-tail call, and median-of-1 supplies no such variance reduction, so the range the published value may
+This is a mechanism rather than a fit. The aggregate of an intact ensemble absorbs a member's extreme
+tail call, and an aggregate of one supplies no such variance reduction, so the range the published value may
 occupy is narrowed in exactly that state to price the missing aggregation: [0.05, 0.95] sits
 strictly inside the per-model clamp [`BINARY_PROB_MIN`, `BINARY_PROB_MAX`] = [0.02, 0.98] that the
-member already passed. It fires only on a single-survivor publish, so a multi-member median
+member already passed. It fires only on a single-survivor publish, so a multi-member aggregate
 publishes as is even one below 0.05, and it never touches the per-model record: the survivor's
 declared value stays on the comment's summary bullet and only the published aggregate moves.
 
@@ -414,14 +445,16 @@ Retune `EXTREME_CALL_LOW` and `EXTREME_CALL_HIGH` to move both, or neither.
 
 ### MC_PROB_MIN, MC_PROB_MAX
 
-The multiple-choice prediction clamp, aligned to forecasting-tools 0.2.92's `PredictedOptionList`
-validator, which unconditionally clamps every option into [0.01, 0.99], renormalizes, and raises
-`ValueError` when any option moves more than 0.05 from its input. Matching those bounds makes the
-upstream validator a no-op on our already-clamped, sum-1 output, which eliminates publish-time
-`ValueError` risk on many-option ballots: a dominant option plus several near-floor options is
-exactly where the upstream renormalize-after-clamp fires the >0.05 raise. See
-`clamp_and_renormalize_probs` and `clamp_and_renormalize_mc`, which clamp before every
-`PredictedOptionList` construction.
+The multiple-choice prediction clamp. It was set to [0.01, 0.99] at the forecasting-tools 0.2.92 bump
+(2026-07-23) because that version's `PredictedOptionList` validator clamped to the same bounds and
+raised `ValueError` when renormalizing moved an option by more than 0.05. A dominant option beside
+several near-floor ones hit exactly that raise at publish time.
+
+forecasting-tools 0.3.8 lowered its floor to 0.001 and takes the difference proportionally from the
+other options. The clamp stays at 0.01, so published forecasts did not change with that bump, and it
+is now our choice rather than the framework's limit. `clamp_and_renormalize_probs` and
+`clamp_and_renormalize_mc` still clamp before every `PredictedOptionList` construction, which keeps
+the validator a no-op.
 
 ### PMF_BELOW_RANGE_KEY, PMF_ABOVE_RANGE_KEY
 
@@ -485,6 +518,7 @@ Changed 2026-07-17 from sol to terra per the blind research-role audit in
 third, with the verdict "MARGINAL EDGE". Changed again 2026-09-22, terra to `gpt-6-sol`: GPT-6 shipped
 with no Terra successor, so every Terra role moved to Sol 6 at the same (low) effort.
 Updated 2026-09-29 to `gpt-6.1-sol`, retaining low effort and the existing budgets.
+Kept on `gpt-6.1-sol` on 2026-10-27 when the gap resolver and the v2 driver moved to `gpt-6.1-terra`. On a two-question trial Terra's output in this role was thinner than Sol's (about half the length, fewer sources), and the role is cheap enough (about $0.13 per question on Sol) that the saving did not justify the loss.
 
 ### NATIVE_SEARCH_MAX_TOKENS
 
@@ -529,24 +563,6 @@ also at low, in `llm_configs.py`, while the forecaster slots set their own effor
 
 Native search web options, passed to the OpenRouter plugins. Context size accepts "low", "medium" or
 "high".
-
-## Perplexity (fallback research provider; dormant while AskNews wins the ladder)
-
-### PERPLEXITY_RESEARCH_MODEL, PERPLEXITY_RESEARCH_MODEL_VIA_OPENROUTER
-
-The model both Perplexity call sites use: the provider factory in `research/providers.py` and the
-orchestrator's AskNews-failure fallback. A single constant because the two sites each carried their
-own literal and silently drifted, with `providers.py` pinned to Perplexity's non-reasoning tier while
-the orchestrator used the reasoning one. The direct-provider route takes the bare slug; the
-OpenRouter route takes it prefixed, which is what `get_openrouter_api_key` keys its routing on.
-
-### PERPLEXITY_WALL_TIMEOUT
-
-A wall-clock cap for the two Perplexity call sites. Both previously had no wall bound at all: unlike
-native search and resolution-source, neither was ever migrated to the gated retry wrapper, so a
-stalled reasoning-tier call could run as long as litellm let it. Sized between
-`GEMINI_SEARCH_TIMEOUT` and the research phase's own budget, generous enough for a reasoning search
-and bounded enough that a stall cannot dominate the phase.
 
 ## Resolution-Source Fetcher (Tier 1)
 
@@ -672,7 +688,7 @@ and the second review pass measured 42 s at 5.2 MiB on a heavier synthetic tree.
 
 Sized so a body around 1 to 2 MiB still gets its second pass on a slower GitHub runner. A bigger body
 near the wall is withheld rather than published, and the real lever for those is
-`RENDERED_DOM_MAX_CHARS` (see `FUTURE.md`). The budget is read against the wall remaining after the
+`RENDERED_DOM_MAX_CHARS` (see the retired design log (git history)). The budget is read against the wall remaining after the
 default pass, so that pass's own cost counts.
 
 ## Inline chart configs (Highcharts), read straight out of the page we already hold
@@ -788,7 +804,7 @@ content stream decompresses past the cap into that page's `''` rather than an un
 The clock also starts late. `extract_pdf_text` reads the declared page count and walks the whole
 bookmark outline before `_read_pages` computes any deadline, and this budget covers neither: the
 measured ceiling is about 16 s for a body built to maximize both, so the real worst case is that
-prologue plus this budget plus one page. See `FUTURE.md`, "The PDF parse overruns `max_seconds`".
+prologue plus this budget plus one page. See the retired design log (git history), "The PDF parse overruns `max_seconds`".
 
 ### DOCUMENT_TEXT_PDF_MAX_BYTES
 
@@ -830,7 +846,7 @@ routes the donated-versus-personal key off that prefix, exactly as `FINANCIAL_CL
 bare `openai/` slug would dial OpenAI directly on a key this repo does not carry (the plan document
 wrote the slug without the prefix, and `GAP_FILL_RESOLVER_MODEL` can omit it only because
 `build_native_search_llm` adds it). The resolver probe of 2026-09-09
-(`scripts/probes/gap_fill_resolver_probe.py`, three runs on questions 44267 and 45199) priced luna at a
+(`scripts/probes/gap_fill_resolver_probe.py`, deleted since with gap-fill v1; three runs on questions 44267 and 45199) priced luna at a
 fifth to a quarter of terra's cost per call at low effort (ratios 0.185 to 0.278) and at two-fifths to
 a half at the configured medium effort (ratios 0.386 to 0.486, luna at medium against terra at low,
 since terra was never probed at medium), with no failed answers in any of the 64 calls.
@@ -1076,21 +1092,38 @@ provider always reads this, because Google AI Studio offers no donated or shared
 ### GEMINI_USE_DONATED_OPENROUTER_KEY_ENV
 
 A toggle for OpenRouter Gemini routing only. It controls whether models such as
-`openrouter/google/gemini-3.1-pro-preview` flow through the Metaculus-donated OpenRouter key
+`openrouter/google/gemini-3.5-flash` flow through the Metaculus-donated OpenRouter key
 (`OAI_ANTH_OPENROUTER_KEY`) with paid-key fallback, or skip the donated wrapper entirely and route
 through the operator's personal `OPENROUTER_API_KEY`. It does not affect the google-genai grounded-search
 provider, which always uses the personal `GOOGLE_API_KEY`.
 
 Default on since 2026-06-16: after Metaculus raised the Google rate limits, the donated key serves most
-Gemini models, including gemini-3.5-flash and gemini-3.1-flash-lite. The known exception is
-gemini-3.1-pro-preview, which is pinned to the personal key via the `DONATED_KEY_BLOCKED_GOOGLE_MODELS`
+Gemini models, including gemini-3.5-flash and gemini-3.1-flash-lite. The known exceptions are
+gemini-3.1-pro-preview, gemini-4-argon and gemini-4-carbon, pinned to the personal key via the `DONATED_KEY_BLOCKED_GOOGLE_MODELS`
 blocklist, with no donated attempt and no 429, pending the Metaculus-side BYOK fix; see
 `TODO(gemini-3.1-pro-donated)` in `fallback_openrouter`. The full reasoning is under
 `gemini_use_donated_openrouter_key` above.
 
 ### GEMINI_SEARCH_DEFAULT_MODEL
 
-The grounded-search model, verified live on the native google-genai SDK on 2026-09-03 with three calls
+`gemini-helium` was selected on 2026-12-18 to replace `gemini-4-hydrogen` at the same thinking levels (`medium` here,
+`low` on the reader). The operator verified the Google AI Studio model list contains `models/gemini-helium`
+(`Gemini Helium`, 1,048,576 input tokens, thinking supported) and `models/gemini-4-helium`; the google-genai
+call uses `gemini-helium`. OpenRouter lists `google/gemini-helium`, created 2026-12-18, at the same per-token
+prices as `google/gemini-4-hydrogen`. Google AI Studio pricing for Helium has not been verified in this receipt.
+The prior Hydrogen pricing and live smoke below are historical; they do not establish Helium's price or behavior.
+
+Hydrogen replaced `gemini-3.8-flash` at the same thinking levels in the 2026-11-13 rotation. Grounding draws
+the same shared monthly pool. On Artificial Analysis Intelligence Index v5.0.1 (read 2026-11-13) Hydrogen
+medium scores 41 at $0.80 per task against 30 at $6.26 for 3.8 Flash medium, and Hydrogen supports low,
+medium, high (default) and xhigh. In the `test_bot_basic` smoke on the PR #82 branch (run 43406470160,
+2026-11-13, Q14333), both `GEMINI_USAGE` rows reported `model=gemini-4-hydrogen`, grounded search took
+42.6s and returned 21 resolved sources. That row read `search_queries=0` and `tool_use_prompt_tokens=n/a`
+although the call plainly searched, so Hydrogen appeared not to populate `grounding_metadata.web_search_queries`;
+nothing functional keyed on it, but grounding-pool usage read from those rows undercounted until confirmed
+against Google's billing view. Helium has not been run through `scripts/probes/gemini_verify.py`.
+
+The previous grounded-search model, verified live on the native google-genai SDK on 2026-09-03 with three calls
 from `scripts/probes/gemini_verify.py`: the response reported `model_version` gemini-3.8-flash, the
 `google_search` tool returned a web search query, `thinking_level` was accepted,
 and `url_context` retrieved a robots-allowed host. Grounding still needs billing enabled on the Google AI
@@ -1167,86 +1200,10 @@ budget, as `_READ_DOCUMENT_HTTP_TIMEOUT_MS` in `research/agentic/tool_backends.p
 lives. That call runs under `asyncio.to_thread`, so its outer `wait_for` cannot cancel it and the retry has
 to fit inside today's budget rather than beside it.
 
-## Second-pass gap-fill
+## Agentic gap-fill
 
-After first-pass research completes, a cheap analyzer identifies up to `GAP_FILL_MAX_GAPS` factual gaps and
-each is resolved by a parallel OpenAI native web search, see `GAP_FILL_RESOLVER_MODEL` below. The whole pass
-fails soft: the forecast proceeds with first-pass research alone if any stage errors out.
-
-### GAP_FILL_ANALYZER_MODEL
-
-Non-grounded gap-listing. It reads the first-pass research and emits a JSON list of up to
-`GAP_FILL_MAX_GAPS` factual gaps under the tight `GAP_FILL_ANALYZER_WALL_TIMEOUT` cap, which soft-fails
-silently on breach, so low effort is the latency-safe choice: the task is decomposition rather than deep
-judgment. Grounded search resolution still uses google-genai directly via `gemini_search_provider`, because
-that path needs the search index. Changed 2026-09-22, terra to `gpt-6-sol`: GPT-6 shipped with no Terra
-successor, so every Terra role moved to Sol 6 at the same (low) effort.
-Updated 2026-09-29 to `gpt-6.1-sol`, retaining low effort and the existing budgets.
-
-### GAP_FILL_MAX_GAPS
-
-Lowered from 5 to 4 on 2026-07-20. The transcript vibe-analysis (Fable) found no positional value cliff, so a
-fixed cutoff is safe now that the analyzer prompt ranks gaps by decision-relevance: see
-`gap_fill_analyzer_prompt`, where the fourth slot holds the least valuable of the kept gaps rather than a
-random one. Three was still judged unsafe, but the fifth gap is empirically a completeness stretch, since only
-about 27% of 221 archived bundles rendered a fifth gap and the observed fifth gaps were confirmatory, so 5 to
-4 is near-zero risk. Do not go below 4.
-
-Since 2026-09-09 the cap applies to the gaps that survive the grade triage (`research/targeted.py`
-`triage_gaps`, `docs/research.md` "v1 triage"), not to the analyzer's raw list, so a gap dropped as
-future-dated, already answered by the first pass, or a restatement never displaces a kept one. The analyzer
-is still asked for at most this many, so the cap binds only when it over-lists; a survivor past it is counted
-as `dropped_over_cap` on the `GAP_FILL_V1_TRIAGE` marker. The 2026-09-09 cost pass confirmed the "do not go
-below 4" rule from the other side: a positional cap of 2 would have dropped the useful gap on 4 of 6 traced
-questions, which is why the lean-out is by grade rather than by count.
-
-### GAP_FILL_ANALYZER_TIMEOUT
-
-The analyzer call is non-grounded, with no Google Search, and should return quickly. A tight timeout prevents
-a single hung analyzer request from holding a research concurrency slot for the full grounded-search budget.
-
-### GAP_FILL_ANALYZER_WALL_TIMEOUT
-
-A wall-clock backstop for the analyzer call, with slight headroom over `GAP_FILL_ANALYZER_TIMEOUT` so the
-cleaner per-request error from litellm fires first when possible (auth failure, model-not-found and the like).
-Same pattern as `NATIVE_SEARCH_WALL_TIMEOUT` against `NATIVE_SEARCH_TIMEOUT`. Without the headroom,
-`asyncio.wait_for` and the litellm request timeout fire at the exact same second and we lose the descriptive
-error message.
-
-### GAP_FILL_MIN_RESEARCH_CHARS
-
-Skip gap-fill when the first-pass research blob has fewer than this many non-whitespace characters, which
-likely means all providers soft-failed and gap-fill would just hallucinate gaps or burn quota.
-
-### GAP_FILL_RESOLVER_MODEL, GAP_FILL_RESOLVER_REASONING_EFFORT
-
-On 2026-06-25 the per-gap resolver migrated off direct-Google grounded Gemini (google-genai on the personal
-`GOOGLE_API_KEY`) to OpenAI native web search via OpenRouter, which bills the Metaculus-donated key. The
-resolver fanned out up to `GAP_FILL_MAX_GAPS` parallel grounded calls per question, a per-gap cost multiplier
-on the personal Google bill and the dominant unwanted spend. The single first-pass grounded Gemini call stays
-on google-genai: the operator is fine paying for one call per question, and it uses `url_context`, which
-OpenRouter cannot replicate. There is no `openrouter/` prefix on the model id here because
-`build_native_search_llm` adds it.
-
-This is agentic single-gap web research whose source-trust judgment lands directly in every forecaster prompt.
-The workers run in parallel under `NATIVE_SEARCH_WALL_TIMEOUT`, so latency is the slowest call rather than the
-sum, and effort stays low.
-
-Changed from sol to terra on 2026-07-20. Terra was preferred or within noise against sol across all three
-2026-07 blind role audits at roughly 40 to 50% lower cost, and these searches are about 44% of research spend
-(17 calls in the 2026-07-19 run), the single biggest research line item, so the cost cut is the dominant
-consideration. The 2026-07-09 bench had sol-low matching terra-low coverage 24 of 25; the blind audits plus the
-cost weight flip it. Changed again 2026-09-22, terra to `gpt-6-sol`: GPT-6 shipped with no Terra successor, so
-every Terra role moved to Sol 6 at the same (low) effort.
-Updated 2026-09-29 to `gpt-6.1-sol`, retaining low effort and the existing budgets.
-
-## Agentic gap-fill v2 (bounded research loop)
-
-Second-generation gap-fill: a bounded agentic loop in `metaculus_bot/research/agentic/` that dry-runs the
-panel's own forecasting template to identify fill, verify and resolution targets, then pursues them with
-search, fetch and read tools. It runs concurrently with v1 during the overlap window, when both flags are on,
-and soft-fails to `""` like v1. See `scratch_docs_and_planning/agentic_gap_fill_v2_plan.md` and
-`docs/agentic_gap_fill.md`.
+The bounded loop in `metaculus_bot/research/agentic/` researches the briefing and its
+driver continues to forecast. See `docs/agentic_gap_fill.md` for tools and fallbacks.
 
 ### GAP_FILL_IMAGE_MAX_SOURCE_PIXELS, GAP_FILL_IMAGE_MAX_EDGE, GAP_FILL_IMAGE_MAX_PIXELS, GAP_FILL_IMAGE_MAX_BYTES
 
@@ -1256,17 +1213,38 @@ The download still uses the shared 5 MiB response cap. An explicit crop can redu
 limits, provided its full source fits the download and decode limits. The normalizer never crops automatically
 or enlarges a small image.
 
+### PYTHON_TIMEOUT_S, PYTHON_DISPATCH_GRACE_S
+
+The child gets its execution time after acquiring the workspace lock. The parent allows
+additional time for process setup and cleanup within the enclosing phase deadline.
+
+### GAP_FILL_IMAGE_TIMEOUT_S, GAP_FILL_IMAGE_RESULT_RESERVE_S
+
+The batch stops waiting for images shortly before the dispatch deadline so it can cancel
+unfinished requests and return completed views in request order.
+
+### GAP_FILL_IMAGE_MAX_PER_CALL, GAP_FILL_INITIAL_RESOLUTION_IMAGE_MAX
+
+Each image-reading tool call accepts at most four images. The initial resolution-source pass can attach up to
+three images to the driver's opening brief.
+
 ### GAP_FILL_IMAGE_MAX_VIEWS
 
-At most four distinct normalized PNG hashes are delivered per question, counting crops as views. Repeated URLs
+At most eight distinct normalized PNG hashes are delivered per question through the image tools, counting crops as
+views. Repeated URLs
 or crops that normalize to an already delivered image reuse the existing image ID and do not consume another
 slot.
 
-### GAP_FILL_IMAGE_MAX_LEADS, GAP_FILL_IMAGE_LEADS_MAX_CHARS, GAP_FILL_IMAGE_METADATA_MAX_CHARS
+### GAP_FILL_IMAGE_MAX_LEADS, GAP_FILL_IMAGE_LEADS_MAX_CHARS, GAP_FILL_IMAGE_LEADS_MIN_PAGE_SHARE, GAP_FILL_IMAGE_METADATA_MAX_CHARS
 
-The HTML image-lead scanner keeps at most three candidate URLs per page. Each URL is capped at 1,000 characters;
-each untrusted alt text or figure caption is capped at 160 characters. The leads are navigation metadata only;
-they do not say the pixels were fetched or inspected.
+The scanner keeps up to eight image URLs per page. Each line can use up to 1,000 characters and the full list
+can use up to 8,007 characters including separators. The scanner limits untrusted alt text and captions to
+160 characters each. Unlabelled images need an informative filename, a declared or responsive width of at
+least 640 pixels and, when specified, a height of at least 320 pixels. The scanner excludes decorative filenames.
+
+Fetch reserves 75% of the available body budget for page text and its continuation marker before adding
+complete image links. Shorter pages leave more space for links. Each link describes an image the researcher
+can inspect separately.
 
 ### GAP_FILL_V2_TOOL_BUDGET_LINE_RESERVE_CHARS
 
@@ -1276,16 +1254,38 @@ space before truncating the tool body and clips the line to the space actually a
 
 ### GAP_FILL_V2_DRIVER_MODEL, GAP_FILL_V2_DRIVER_EFFORT
 
-Driver model and effort picked by the blind five-arm replay eval on 2026-07-17,
-`scratch/driver_replay_2026-07-17/blind_judge_report.md`: terra-low ranked first (fetch-verified grounding,
-best source mix, 30 s wall, $0.36 per question), terra-medium second; sol-low burned budget on near-duplicate
-searches and came fifth; sonnet-5 cited unfetched URLs, which is disqualifying for a researcher. All candidates
-were openai or anthropic, so the loop's litellm binding routes via the donated OpenRouter key. Changed
-2026-09-22, terra to `gpt-6-sol`: GPT-6 shipped with no Terra successor, so every Terra role moved to Sol 6 at
-the same (low) effort default.
-Updated 2026-09-29 to `gpt-6.1-sol`, retaining low effort and the existing budgets.
+The default driver is Opus 5.6 at high effort (operator, 2026-12-21). Opus 5.5 moved to high on 2026-12-05: at medium, smoke run 47547060644
+spent 2,074 reasoning tokens across 30 loop calls, so the model barely reasoned, and caching kept the loop at about
+$0.31 per question; high was estimated at $0.10 to $0.30 more per question, unmeasured for accuracy. `GAP_FILL_V2_REVERT_TO_TERRA` selects
+the Terra low-effort fallback configuration. See `docs/roster_history.md` for the rationale.
+
+### GAP_FILL_V2_REQUESTS_PER_HOST
+
+How many requests the research loop may have open at one host. It was 1 until 2026-12-27.
+
+A `fetch` call has 90 s, and the wait for its host's turn counts against it. The loop asks for several pages
+in one turn, often all from one site. When that site is slow, each request holds the turn for up to 20 s
+(`RESOLUTION_SOURCE_HTTP_TIMEOUT`), so four or five reads use up the 90 s and the rest time out unread.
+From 2026-12-23 to 2026-12-27 that tool timeout hit 23 calls on 10 questions, in 6 of 58 forecasting runs. All 6
+runs show one host answering a chain of requests about 20 s apart (data.gov.au, open.canada.ca,
+www.contrataciones.gov.py, and web.archive.org in three). In run 51944713072 two open.canada.ca reads left
+the queue with 2.7 s and 0 s of their 90 s left. The log line for a tool timeout doesn't name the URL, so the
+match for each single call is inferred.
+
+With one place, about four 20 s reads of a site finish inside a call's 90 s. With two, about eight do. Nine
+of the 10 questions lost at most two calls, so two places cover them unless questions running together queue
+at the same site, or the reads are archive pages, which take two requests each. Question 1097 lost nine
+across several turns and may still lose some. Two at once has not been tried against these sites. An
+overloaded one may answer both more slowly or refuse the second, so compare `http=429` on the loop's fetch
+lines after the merge.
+
+The cited-source provider keeps one request per host.
 
 ### GAP_FILL_V2_READER_MODEL
+
+`gemini-helium` was selected on 2026-12-18 for both native research surfaces; the reader keeps its `low`
+thinking level. See the `GEMINI_SEARCH_DEFAULT_MODEL` entry. The paragraphs below record the earlier Gemini 3.8
+Flash verification.
 
 The `read_document` backend model on the native google-genai path,
 `research/agentic/tool_backends.py._run_document_read_sync`. Verified live on that SDK on 2026-09-03 with
@@ -1293,8 +1293,9 @@ The `read_document` backend model on the native google-genai path,
 `thinking_level` was accepted, so the old caution that this id was unverified on the native AI Studio API is
 retired.
 
-It is the same id the grounded-search provider runs, at $0.75 in and $3.75 out per 1M through 2026-12-31 then
-$1.50 and $7.50 (ai.google.dev, read 2026-09-03), against $1.50 and $9.00 for the gemini-3.5-flash it replaces.
+The earlier `gemini-3.8-flash` reader shared the grounded-search model, at $0.75 in and $3.75 out per 1M
+through 2026-12-31 then $1.50 and $7.50 (ai.google.dev, read 2026-09-03), against $1.50 and $9.00 for the
+gemini-3.5-flash it replaced.
 
 A wrong id still soft-fails `read_document` (model-not-found becomes an error outcome), silently disabling the
 directed-reading rung. `url_context` is also robots-gated, which is a separate cause of the same symptom: the
@@ -1303,34 +1304,51 @@ can be the host's policy rather than a bad id.
 
 ### GAP_FILL_V2_MAX_TOOL_CALLS
 
-Parallel tool calls each count against the cap. Steps are where latency lives, so batching is encouraged rather
-than rationed. Raised with the W2 ambition floor on 2026-07-21: v2 runs 41 to 60 s of the
-`GAP_FILL_V2_WALL_DEADLINE` budget, so the headroom is free. The satisficing problem was ambition rather than
-budget, and with the conclude-gate floor in place the extra slots let the driver dig deeper on the few
-decision-relevant gaps instead of stopping early.
+The research tool budget excludes the private initial forecast. Calls in a batch consume
+individual slots. The researcher receives a remaining-budget update after each batch.
 
 ### GAP_FILL_V2_WALL_DEADLINE
 
-A hard wall for the whole loop, inside v1's worst-case envelope (`GAP_FILL_ANALYZER_WALL_TIMEOUT` then the
-resolver wave under `NATIVE_SEARCH_WALL_TIMEOUT`), so running v2 concurrently with v1 adds no research-phase
-wall-clock. The loop is anytime: hitting the deadline emits banked findings, never `""`.
+The loop wall is bounded further by the remaining per-question research budget.
 
 ### GAP_FILL_V2_CONCLUDE_THRESHOLD
 
-With fewer than this many seconds remaining, the harness rejects every tool except conclude, forcing the loop to
-wrap up inside the wall deadline.
+Below this threshold the researcher is asked to finish and further research calls are declined. The tool list stays stable for caching.
 
 ### GAP_FILL_V2_MIN_CONTENT_CHARS
 
 Below this many extracted chars, the fetch ladder escalates plain HTTP to headless-Chromium rendering. It is the
 JS-wall heuristic, consumed by `tools.py`.
 
-### GAP_FILL_V2_MAX_GAPS
+### RESEARCH_FILE_BYTES, RESEARCH_PAGE_FILE_BYTES, RESEARCH_INPUT_BYTES, RESEARCH_WORK_BYTES, PYTHON_MEMORY_BYTES
 
-The maximum ranked gaps the driver's `set_research_plan` tool may register (W1). An independent knob from v1's
-`GAP_FILL_MAX_GAPS`: v2 gaps are cheap, since there is no dedicated per-gap search call and the driver works one
-shared tool budget, but a focused work-list still beats a sprawling one. The gap list is ranked by
-decision-relevance, so the cap drops the least forecast-moving gaps.
+These bound one download, all retained inputs, scratch files and output, and the address
+space of one Python process. See [agentic research](agentic_gap_fill.md) for measurements.
+
+The file limit went from 64 to 512 MiB, and the inputs limit from 256 MiB to 1 GiB, on 2026-12-27.
+Many Mantic questions resolve on a count inside a bulk open-data file. On 7 of the 11 Mantic questions
+forecast from 2026-12-26 03:00 to 2026-12-27 00:10 UTC, the research report or forecast said the
+official file was over the 64 MiB limit, so it estimated the figure indirectly. Sizes the bot reported
+in the runs since 2026-12-23 include 87, 116, 141, 151, 175, 182, 285, 363, 408, 459 and 470 MB, all of
+which now fit. Files of 678 MB, 688 MB, 1 GB, 1.7 GB and 4.8 GB still do not.
+
+`RESEARCH_PAGE_FILE_BYTES` keeps the old 64 MiB for the cited-source provider and `read_document`. Their
+walls are 45 s and 25 s, so a larger file would spend the time the question's other pages need and still
+not finish. The loop's `fetch` can download the file afterwards. `live-run` backtests keep it for every
+download, because their leak gate reads each saved text file whole on the event loop.
+
+### RESEARCH_DOWNLOAD_TIMEOUT_S
+
+How long the research loop's `fetch` may spend on one file, against `RESOLUTION_SOURCE_HTTP_TIMEOUT`
+for every other request. Only a body that can be saved in the workspace gets it. A host that goes quiet
+is still dropped after `RESOLUTION_SOURCE_HTTP_TIMEOUT`, because that stays the connect and read limit.
+The download also gives up its host's turn after `RESOLUTION_SOURCE_HTTP_TIMEOUT`, so the next request to
+that host starts beside it instead of queueing for the full minute.
+
+60 s is what the largest allowed file needs at 8.5 MiB/s. In the 12 runs since 2026-12-23 where the
+cited source's only loss was an unsupported file, that provider finished in 0.5 to 6.6 s. If each hit the
+64 MiB limit, the slowest ran at 9.7 MiB/s or better. The logs did not record the bytes, so treat that as
+an estimate. 60 s also leaves 30 s of the tool's 90 s for an archived copy when a small file fails.
 
 ## Financial Data Provider
 
@@ -1396,7 +1414,21 @@ saturated pool burn their `wait_for` budget without executing, so an over-eager 
 degrades unrelated providers on others. Twelve is well above any plausible real question, since the classifier
 prompt asks for the resolving series rather than a sector sweep, while bounding the worst case.
 
-## SEC EDGAR client (`research/sec_edgar.py`; standalone, not yet a ladder rung)
+### PROJECT_USER_AGENT
+
+The project identity, with the repository URL as contact. The FRED and ALFRED fetch seam in `research/ts_fetch.py` sends
+it, followed by `requests`, in place of the measured Safari header set. Measured 2026-12-06: `fredgraph.csv` and
+`alfredgraph.csv` held a request carrying the Safari headers past the 20-second read timeout every time, and answered
+the same request in 0.3 to 0.6 seconds with the default `requests` identity or this one. Every FRED read (the time-series
+anchor, the financial-data provider and the known-API ladder) goes through that seam.
+
+### WIKIMEDIA_USER_AGENT
+
+The project identity Wikimedia requires for automated fetching, followed by the installed `aiohttp` version. The shared
+host-aware header helper sends it only to Wikimedia domains and their subdomains; other hosts retain the measured Safari
+header set.
+
+## SEC EDGAR client (`research/sec_edgar.py`; known-API ladder rung)
 
 ### SEC_EDGAR_CONTACT_EMAIL_ENV, SEC_EDGAR_USER_AGENT_TEMPLATE
 
@@ -1441,7 +1473,7 @@ skipped entirely rather than publishing a weak ensemble.
 
 Lowered to 1 on 2026-07-20, having gone 3 to 2 to 1 over that day. A threshold equal to the roster width
 tolerates zero drops, each step below it tolerates one more, and 1 accepts publishing on a single surviving
-forecaster. The operator accepts a single-forecaster publish: median-of-1 is the forecast itself, and
+forecaster. The operator accepts a single-forecaster publish: the aggregate of one is the forecast itself, and
 exception-driven drops stay CI-visible, counted as degradation since 687e113, so a degraded run, even one thinned
 to a lone model, still reddens CI rather than silently withholding the question.
 
@@ -1465,7 +1497,8 @@ both relationships.
 
 ### WALL_CLOCK_STACKING_MIN_BUDGET
 
-Below this remaining-budget threshold, skip stacking and force `fallback_median` aggregation. Sized to clear the
+Below this remaining-budget threshold, skip stacking and force the base-combine fallback (`fallback_base_mean` under
+`CONDITIONAL_STACKING`). Sized to clear the
 publish-hardening worst case, which is the prediction POST plus the comment POST, each up to
 `PUBLISH_POST_TIMEOUT * (PUBLISH_POST_RETRIES + 1)`, plus headroom.
 
@@ -1487,16 +1520,17 @@ prediction has to beat the close, and a comment posted a few seconds late is sti
 
 ### TIME_BUDGET_FAST_PATH_THRESHOLD
 
-Below this effective budget, drop the optional research stages, meaning every provider but the primary plus both
-gap-fill passes, and publish on the fast path.
+Below this effective budget, drop the optional research stages, meaning every provider but the primary plus the
+agentic research loop, and publish on the fast path.
 
-Sized at exactly the full pipeline's configured worst case: research 1155 s (the provider phase is 600, being
-AskNews 300 plus summarizer 300 sequentially inside one provider, then gap-fill 555, being analyzer 135 plus
-resolver wave 420), plus `FORECASTER_SOFT_DEADLINE` 600, plus the publish tail 60, which totals 1815 s. So the
-rule reads: stop running the optional stages once the full pipeline's worst case no longer fits the window. The
-value is that sum, so there is no band where the envelope does not fit but the fast path stays off.
-`SUMMARIZER_WALL_TIMEOUT` is defined further down the file, which is why the sum is stated rather than spelled as
-an expression.
+The cutoff remains 1,815 seconds. Its earlier component-by-component derivation included the retired gap-fill v1
+analyzer and resolver stages, so those values no longer describe the current pipeline. The active fast-path rule
+uses this configured cutoff to stop optional providers and the agentic research loop when the close-limited budget
+falls below it.
+
+Astra and Sol wait for Opus's forecast turn (up to 300 s) before their own 600 s, so the configured worst case is now
+300 s longer than the cutoff assumes. The cutoff did not move because the wait only uses spare time: it ends once
+one `FORECASTER_SOFT_DEADLINE` of budget is left, so the members keep the time they had when all three started together.
 
 The measured false-positive cost is zero: 0 of 99 published triple-era questions had less than 54 minutes of
 headroom at run start (`scratch/residual_2026-08-24/time_budget_design.md`), and the optional stages are worth
@@ -1577,21 +1611,6 @@ summarizer's litellm per-request timeout (`UTILITY_MODEL_CONFIG` in `llm_configs
 aligns with the underlying request budget. On breach the summarizer soft-fails to the raw AskNews articles rather
 than hanging the question.
 
-## Benchmark driver tuning
-
-### TYPE_MIX
-
-The distribution mix over question types, ordered as (binary, numeric, multiple_choice).
-
-## BACKTEST SETTINGS
-
-### LEAKAGE_DETECTOR_MODEL
-
-A mechanical leakage screen over research text, backtest-only. The task is saturated, so luna is the cheapest
-capable tier: mini to luna on 2026-08-03; luna -> GPT-6 luna on 2026-09-22. Same day, the detector's `max_tokens=500`
-cap was removed and its effort raised to `high` (briefly `max` the same day): this backtest-only screen is not time-sensitive, and a max_tokens
-cap crashes calls for no good reason since reasoning tokens count against it (see `metaculus_bot/backtest/leakage.py`).
-
 ## Per-type stacking gates
 
 ### BINARY_STACKING_ENABLED_ENV, MC_STACKING_ENABLED_ENV, NUMERIC_STACKING_ENABLED_ENV
@@ -1600,10 +1619,10 @@ Each question type has an independent enable and disable flag. All three default
 `main.py`, which reads them via `env_flag_enabled(..., default=False)`. A deploy opts a type back into stacking by
 setting `<TYPE>_STACKING_ENABLED=true` in its env.
 
-Background: ablation showed the stacker hurts numeric CRPS (median beats stack, p=0.042), so the numeric disable
+Background: an n=88 stacking evaluation found the stacker hurts numeric CRPS (median beats stack, p=0.042), so the numeric disable
 is evidence-backed. Binary was a tie (p=0.496), so binary and MC are off as a low-risk default, being a
-tie-at-best plus compute, and unmeasured on the current stack. Revisit after a prod-ish ablation or marker-era
-resolutions; see `scratch_docs_and_planning/prod_ish_ablation_plan.md`.
+tie-at-best plus compute, and unmeasured on the current stack. Revisit after a production-like evaluation or
+marker-era resolutions.
 
 ## Prediction-market provider (Workstream G)
 
@@ -1615,9 +1634,10 @@ post-resolution pricing into the rationale. That is why the provider is hard-dis
 `is_benchmarking=True`.
 
 It is on in all prod workflows as of commit 3c12dbe, and prod runs with `is_benchmarking=False`, so the guard does
-not suppress it there. The benchmarking guard means the standard `make backtest_*` gate cannot measure its
-forecasting value: it was validated via the manual `test_bot.yaml` prod-mode run plus opt-in live integration
-tests instead. See `atlas_inspired_improvements.md` section G.
+not suppress it there. The benchmarking guard meant the live-research backtest of the time could not measure its
+forecasting value, so it was validated via the manual `test_bot.yaml` prod-mode run plus opt-in live integration
+tests instead. The archive-replay backtest (`make backtest`) replays the market section as production archived it.
+See `atlas_inspired_improvements.md` section G.
 
 ### PREDICTION_MARKET_TIMEOUT
 
@@ -1626,28 +1646,28 @@ venue fan-out and the Manifold detail enrichment. It runs inside `asyncio.gather
 providers, so raising it adds no wall-clock time to the research phase; for scale,
 `NATIVE_SEARCH_WALL_TIMEOUT` is 420, Gemini 360 and AskNews 300.
 
-150 is the ranked pipeline's 131.5 s worst case (the table under the next section) plus margin. It was 30.0 under
-the keyword and fuzzy design, which a roughly 36k-token ranking call and a full catalogue pull do not fit inside.
-`prediction_market.SNAPSHOT_STAGE_BUDGET_S` recomputes that worst case from these constants and WARNs loudly at
-provider init when an env override sits below it, so a stale `PREDICTION_MARKET_TIMEOUT=30` in a `.env` cannot
+210 is the ranked pipeline's 193.0 s worst case (the table under the next section) plus 17 s of margin. It was
+30.0 under the keyword and fuzzy design, which a roughly 36k-token ranking call and a full catalogue pull do not fit
+inside. `prediction_market.SNAPSHOT_STAGE_BUDGET_S` recomputes that worst case from these constants and WARNs loudly
+at provider init when an env override sits below it, so a stale `PREDICTION_MARKET_TIMEOUT=30` in a `.env` cannot
 masquerade as a generic snapshot timeout.
 
 ## Ranked market retrieval (the two LLM stages and the catalogue pull)
 
 Wall caps and backoff ladders for the snapshot's two LLM stages, plus the bounds on the full Kalshi events
-catalogue pull. Each stage's worst case is `(len(backoffs) + 1) * wall + sum(backoffs)`, and the serial chain of
-those worst cases has to fit under `PREDICTION_MARKET_TIMEOUT`. Stages 1a and 1b run concurrently, so the chain
-takes the max of them.
+catalogue pull. An LLM stage's worst case is `(len(backoffs) + 1) * wall + sum(backoffs)`. A venue HTTP stage uses
+the maximum venue attempt count and the backoff schedule multiplied by the jitter upper bound. The serial chain
+has to fit under `PREDICTION_MARKET_TIMEOUT`. Stages 1a and 1b run concurrently, so the chain takes the max of them.
 
-| stage                                   | cap                    | worst |
-|-----------------------------------------|------------------------|-------|
-| 1a Kalshi catalogue (wall)              | 40.0                   |  40   |
-| 1b query author (concurrent with 1a)    | wall 20, backoffs (1,) |  41   |
-| 1a PredictIt dump (concurrent)          | 10 x 2 + 0.5           |  20.5 |
-| 2  venue search                         | 10 x 2 + 0.5           |  20.5 |
-| 2.5 manifold detail fan-out (wall)      | 10.0                   |  10   |
-| 4  ranking                              | wall 60, backoffs ()   |  60   |
-| total                                   | max(41, 40, 20.5) + 20.5 + 10 + 60 | 131.5 |
+| stage                                   | cap                                | worst |
+|-----------------------------------------|------------------------------------|-------|
+| 1a Kalshi catalogue (wall)              | 90.0                               |  90   |
+| 1b query author (concurrent with 1a)    | wall 20, backoffs (1,)             |  41   |
+| 1a PredictIt dump (concurrent)          | 10 x 2 + 0.5 x 1.5                 |  20.75|
+| 2  venue search                         | 10 x 3 + (0.5 + 1.5) x 1.5        |  33   |
+| 2.5 manifold detail fan-out (wall)      | 10.0                               |  10   |
+| 4  ranking                              | wall 60, backoffs ()               |  60   |
+| total                                   | max(90, 41, 20.75) + 33 + 10 + 60  | 193   |
 
 ### MARKET_QUERY_AUTHOR_WALL_TIMEOUT, MARKET_QUERY_AUTHOR_BACKOFFS, MARKET_RANKER_WALL_TIMEOUT, MARKET_RANKER_BACKOFFS
 
@@ -1659,37 +1679,47 @@ universe plus Manifold enrichment, and prefill scales with it.
 ### KALSHI_CATALOGUE_WALL_TIMEOUT, KALSHI_PAGE_SLEEP_S, KALSHI_PREFETCH_EVENT_LIMIT, KALSHI_PREFETCH_MAX_PAGES
 
 The Kalshi catalogue pull gets a wall-clock budget for the whole paginated fetch, retries included, so pagination
-can never push the snapshot past its own timeout. The per-page `aiohttp.ClientTimeout` sits under this wall, not
-beside it.
+can never push the snapshot past its own timeout. The per-page `aiohttp.ClientTimeout` uses the time remaining
+inside this wall, so it sits under the wall rather than beside it.
 
-`KALSHI_PAGE_SLEEP_S` at 0.25 is measured, on the value itself. Six full cold pulls through the real
-`kalshi_prefetch_events` (2026-08-04 and 05, free unauthenticated GETs,
-`scratch/market_port_2026-08-04/kalshi_page_sleep_probe.py`, receipts in that directory's `qa_artifacts/`) all
-completed: 10,083 to 10,093 events over 51 pages every time, zero 429s, wall 16.90 to 25.37 s against this 40 s
-cap. Compare the zero-sleep baseline it replaced, an HTTP 429 on 2 of 4 pulls with 8 to 18% of the catalogue lost,
-and the 0.25 value is doing the work it was introduced for. That matters because a 429 is deliberately
-non-retryable for this venue: the pull stops, reports incomplete, and bumps both degradation counters, so the
-sleep value can redden CI on a condition it causes.
+The limits are sized to catalogue growth. The open catalogue was about 10.1k events over 51 pages on 2026-08-04,
+when the wall was 40 s, and about 15,200 events over 76 pages on 2026-10-17, roughly 70 events a day. Three
+production pulls that week hit the 40 s wall near page 76, at about 0.53 s per page under the old 0.25 s sleep.
+`KALSHI_PREFETCH_EVENT_LIMIT` at 30,000 and `KALSHI_PREFETCH_MAX_PAGES` at 150 (the endpoint's maximum page is 200
+events) cover about six months of that growth, and a pull that reaches either bound with the cursor still open
+reports itself truncated, so running out shows up as an alert rather than a silently short universe. The 90 s
+wall fits 150 pages at the 0.5 s per page that Kalshi's allowance sustains, with little left for other traffic.
 
-The wall decomposes exactly, which is what makes the headroom trustworthy rather than lucky: 50 sleeps times 0.25
-is 12.50 s fixed, plus 4.29 to 12.77 s of actual fetch, with a residual of about 0.10 s. So the sleep is half to
-three-quarters of the elapsed pull and the worst observed case used 63% of the wall. Only the run's first question
-pays it, thanks to a 6-hour TTL cache, and it does not move `SNAPSHOT_STAGE_BUDGET_S`, since stage 1a already
-takes the max of the author wall, this wall and the HTTP stage.
+Kalshi rations `/events` with a token bucket, measured live on 2026-12-22 from a cloud address. The bucket holds
+600 tokens and refills at 200 a second, and one catalogue page costs 100 whatever its size or filters, so a scan can
+sustain 2 pages a second after a burst of 6. In all 950 responses that carried the headers,
+`(x-ratelimit-limit - x-ratelimit-remaining) / x-ratelimit-reset` was exactly 200.0, which makes `reset` the seconds
+until the bucket is full. A refused request costs nothing. The 429s carry those headers and the 200s usually do not,
+and a page served from Kalshi's CDN cache (`x-cache: Hit`, kept 15 s) is free.
 
-Headroom to raise it if a 429 ever returns: 0.3 projects to about 27.8 s and 0.4 to about 32.8 s at the worst
-measured fetch, so 0.4 is the practical ceiling under this wall. Beyond it `attempt_budget`, which doubles as the
-per-page HTTP timeout, starves the late pages and trades throttle-loss for wall-timeout-loss, bumping the same two
-counters. Raising the wall alongside is the other lever.
+So a 429 is not a failure: the pull waits `(cost - remaining) / refill rate` seconds, all read off the refusal's own
+headers, and asks again until its 90 s wall. A 429 whose headers are missing or make no sense waits
+`HTTP_RETRY_BACKOFFS_SECS[0]` instead, and one that asks for more time than the wall has left ends the pull at once.
+An 81-page catalogue takes about 40 s with the bucket to ourselves. Other traffic drains the same bucket (28 to 199
+tokens a second during the measurements; a bucket per IP address is the likely reason but is not proven). The wall
+covers a scan while that traffic stays under about `200 - 100 * pages / 90` tokens a second: 110 at 81 pages, 100 at
+90, falling by 1 for every page the catalogue grows. Past that the pull ends incomplete, usually as `error(http_429)`,
+uncached and alertable, exactly as before. The `Kalshi catalogue:` log line reports what the other traffic spent
+(docs/telemetry_markers.md "KALSHI_CATALOGUE" says how to read it). If incomplete scans on the Actions runners keep
+showing more than that, the lever is fewer scans (sharing one across runs), not a different sleep.
 
-One residual observation, benign but worth knowing before re-probing: back-to-back pulls 60 s apart got
-monotonically slower (fetch 4.47, then 8.15, then 12.77 s), and the same cadence at 120 s gaps stayed flat (4.29,
-4.41, 7.11 s). That looks like soft rate pressure that drains, never a 429, and prod pulls the catalogue once per
-run, so it constrains probe design (space pulls out, or a probe's own cadence manufactures the slowdown it
-reports) rather than the constant.
+`KALSHI_PAGE_SLEEP_S` at 0.1 only spaces requests out, and is the shortest wait after a 429. It is not what keeps the
+pull inside the allowance, because no fixed sleep can while other traffic varies. Four full pulls at 0.1 s finished
+with no 429 from a residential address on 2026-10-21, in 22.68 to 29.02 s, faster than the bucket above allows, so
+either many of those pages were cached or the allowance was different then. They say nothing about it now: 14
+production runs lost the catalogue to a 429 at the same setting between 2026-12-20 and 2026-12-22, when the first
+refusal still ended the pull.
 
-`KALSHI_PREFETCH_EVENT_LIMIT` is a runaway guard well above the roughly 10.1k live open events;
-`KALSHI_PREFETCH_MAX_PAGES` is the real bound.
+Only a complete pull enters the 6-hour cache. An incomplete pull still serves the requesters already sharing its
+single-flight fetch, but it is not cached, so each later question that arrives after that fetch finishes starts a
+new pull and can wait up to the wall again. That wait does not add up inside one question: a snapshot runs one pull
+(two only if the pull it was sharing is cancelled), beside the query author, and its 193 s worst case above already
+counts the full 90 s. Each Actions run is a fresh process, so every run that forecasts anything pays for one full pull.
 
 ## Time-Series Anchor Provider (Phase B)
 
@@ -1714,7 +1744,7 @@ A chart-image side channel. When on, and `TS_ANCHOR_ENABLED` is also on, the pro
 (the series plus its P10 to P90 band, sized in `research/ts_chart.py`) for single-level questions and stashes it
 per qid; the forecaster passes it to each base model as a vision message.
 
-Off everywhere until the text-versus-image A/B, see `FUTURE.md` "TS anchor chart image". Independent of
+Off everywhere until the text-versus-image A/B, see backlog task-33 "TS-anchor chart image A/B". Independent of
 `TS_ANCHOR_ENABLED` so the text anchor can ship before the costlier, unvalidated image does. Note that matplotlib
 is a dev-only dependency, so under the bot workflows' `--no-dev` install, flipping this on degrades to the
 text-only anchor with one ERROR log.
@@ -1782,3 +1812,60 @@ A per-record serialized-payload cap. A raw AskNews dual-phase pull or a grounded
 beyond this many chars the payload is replaced with a bounded truncation marker, carrying a preview and the
 original length, so one giant pull cannot blow up the log file. GitHub Actions zips the artifact on upload, so
 on-disk size is the only concern, and 200 KB per record is generous headroom for real payloads.
+
+## Research protocol bench (experiment-only)
+
+`RESEARCH_LEAK_HOSTS` blocks llmodds.com, vortavor.com and asturna.com because they publish AI agents’ forecasts of bench questions.
+
+### RESEARCH_PROTOCOL_BENCH_EFFORT
+
+Prior scale receipt: saved `research_protocol_bench_sonnet` and `research_protocol_bench_sonnet_high` binary pre-to-final forecasts imply 52 and 48 hypothetical outcome-specific peer-point differences, with standard deviations 134 and 137 points respectively; both outcomes are counted because the questions are unresolved. Effect and group-offset scales are 100 points and noise scale is 150 points.
+
+The constants in this group configure the paired simple-versus-rigor research bench. The question ordering seed,
+original nowcast question and rigor gate values come from the 2026-12-18 bench plan and its Dec 11 protocol source.
+The smoke run added question 46524 to `RESEARCH_PROTOCOL_BENCH_NOWCAST_QIDS` because the live count had reached
+2,325 against a threshold of 2,500 with 13 days left. The two-character minimum for evidence keeps short numeric
+results such as 42 citable while leaving list markers and isolated characters unnumbered.
+
+The 2026-12-19 trace reviews added six questions to the nowcast sensitivity analysis.
+
+- 46433. Argentina's Senate passed the amended bill during the December 17–18 session.
+- 46891. Lavrov arrived in Miami on December 13, meeting the Florida visit criterion.
+- 47016. The Paraguay River reached 8.07 m on December 19, far above the displayed upper bound of 4.205 m.
+- 47022. Kuwait attributed the December 14 attacks to Iran that day and repeated the accusation on December 16.
+- 47025. The CDC listed a new chikungunya notice for Cuba dated December 10.
+- 47087. The FDA issued its complete response letter on December 18.
+
+Both arms use `RESEARCH_PROTOCOL_BENCH_FETCH_MIN_CHARS` for distinct fetches. After removing navigation and
+whitespace, the December 19 firewall page had 106 characters and the Panama Canal menu had 74. The threshold
+of 200 kept the Summit weather observations (230 characters). Successful file downloads count even when
+the tool cannot preview them. A page-specific JSON payload for another route does not count.
+
+## MODEL-ABILITY FIT: when each ensemble member was released, and whether it is a small or fast tier
+
+### MODEL_RELEASES, ModelRelease, FLAGSHIP_TIER, SMALL_TIER, OPENROUTER_LISTING
+
+The hierarchical model-ability fit (`performance_analysis/model_ability.py`, `docs/performance_analysis.md` "Model
+ability on one scale") gives every model a shared trend in release date and a fixed effect for small or fast models,
+so it needs each fitted model's release date and tier. The table holds every model that has served as an ensemble
+member on Metaculus; the fit raises on a model without a row, so a new member needs one before the next fit.
+
+Dates are the `created` timestamp in OpenRouter's public model catalog (`https://openrouter.ai/api/v1/models`, read
+keylessly on 2026-12-04), which is the date OpenRouter listed the model and usually its release day. Six models had
+left the catalog and use secondary sources, named in each row: claude-sonnet-4 (Claude 4 launch, 22 May 2025),
+qwen3-235b-a22b-thinking-2507 (25 July 2025, one source says 26), kimi-k2-0905 (5 September 2025; Wikipedia says 9
+September), grok-4-fast (Engadget's 20 September 2025 report of xAI's announcement; other sources give 19 to 22
+September), gemini-3-pro-preview (18 November 2025, Wikipedia) and grok-4.1-fast (19 November 2025). None of these
+is a primary vendor page. A few days of error moves a point on the release-date spline by a negligible amount.
+
+The small or fast tier is Sonnet, Flash and the fast Grok variants; every other model, open-weight ones included, is
+a flagship. Gemini 4 Argon and the Sol models are their vendors' frontier tier at the time (Argon is priced as Carbon,
+Sol at twice Terra; `docs/roster_history.md`).
+
+`KNOWN_API_CSV_MAX_ROWS` bounds a known-API workspace CSV at 100,000 observations.
+
+`CONTINUATION_MAX_PYTHON_CALLS` (5) caps the `run_python` calls Opus may make during its forecast continuation, and
+`CONTINUATION_MAX_STEPS` (6) caps the continuation's model turns, research and Python together: five tool turns plus the answer. Exhausting the
+steps falls back to the single-call forecast inside the unchanged continuation wall (`docs/agentic_gap_fill.md`).
+
+All delivered research images go to peers in order, subject to the original image tool limits.

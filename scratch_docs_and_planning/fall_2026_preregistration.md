@@ -143,11 +143,28 @@ on the clustered interval. Everything else is noise until the next checkpoint, a
 verdict is reported as a score gap and nothing more. A miss (a wrong-sided consensus, a forfeit, a
 `WALLCLOCK_ABORT`) gets a trace dossier per the residual-analysis playbook whatever these rules say.
 
-Four things stay fixed through the season. The roster stays as it is, because a change would open a
-new era and reset every read. `TAIL_WIDEN_K_TAIL` stays at 1.0 under the rule in read (b). Stacking
-(a second LLM rewriting the ensemble's forecast), the probabilistic tools and a mean aggregate stay
-off, since all three were benchmarked and rejected; the per-bin Mantic grids are the one standing
-exception. A new prompt rule ships only on a cohort measurement.
+At preregistration, four things were held fixed through the season. The roster was to stay as it was,
+because a change would open a new era and reset every read. `TAIL_WIDEN_K_TAIL` was to stay at 1.0 under
+the rule in read (b). Stacking (a second LLM rewriting the ensemble's forecast), the probabilistic tools
+and a mean aggregate were to stay off, since all three had been benchmarked and rejected; the per-bin
+Mantic grids were the one standing exception. A new prompt rule was to ship only on a cohort measurement.
+
+## Amendments (2026-11-04, first checkpoint)
+
+The roster did not stay frozen: four merges changed models or research roles after this document
+(021e059 gpt-6-sol and opus-5.5, #73 gpt-6.1-sol, #77 gemini-4-argon, #79 Terra research roles). Each is a
+labelled fine sub-era in `eras.py`, and the operator ruled that every read pools them as one fall arm, so
+read (a) selects on the coarse field: `--era-field triple_subera --treated-era triple_fall_config
+--comparison-era triple_ranked_market`. The secondary comparison against the whole three-model era is now
+runnable because `era_gap` accepts several labels per arm. The operator also shipped one new prompt rule,
+`_COUNT_PROCESS_RULE`, on mechanism reasoning rather than a cohort measurement, departing from the "a new
+prompt rule ships only on a cohort measurement" clause above; the market snapshot gained a metadata column in
+the same branch. Both change what forecasters see and take an era label at their merge. First-checkpoint
+numbers are in `scratch/residual_2026-11-04/SYNTHESIS.md`.
+
+## Amendment (2026-12-04, agent-forecaster change)
+
+A fifth mid-season configuration change opens the `agent_forecaster` era at the merge-to-`main` committer timestamp. Opus 5.5 now drives the research loop and continues its conversation as a published member; Astra and Sol read the loop transcript. The Google forecaster slot and gap-fill v1 are removed, and the mean is used for binary and multiple-choice questions on structural grounds for the new panel. The 2026-12-03 replay was neutral on those types, so this change does not claim a measured aggregation gain. The boundary is merge `2f50b5b` (PR #89) at 2026-12-06T01:56:19Z, recorded in `metaculus_bot/performance_analysis/eras.py` as the `agent_forecaster` fine sub-era and its own coarse bucket, `triple_agent_forecaster`, so fall-arm reads on `triple_fall_config` exclude it.
 
 ## Links
 

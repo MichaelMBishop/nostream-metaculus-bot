@@ -22,6 +22,7 @@ import asyncio
 import logging
 import math
 
+import openai
 from forecasting_tools import (
     BinaryQuestion,
     GeneralLlm,
@@ -162,12 +163,8 @@ def _skip_stacking_for_budget(
     if remaining >= floor:
         return False
 
-    # F15: the base-combine re-entry uses MEAN under STACKING and MEDIAN under
-    # CONDITIONAL_STACKING (see ``base_combine_strategy`` in
-    # aggregation_pipeline.py). The marker must match the actual aggregation
-    # method so residual analysis cuts bucket the two paths correctly.
     budget_skip_outcome = (
-        "fallback_median" if pipeline.strategy == AggregationStrategy.CONDITIONAL_STACKING else "fallback_mean"
+        "fallback_base_mean" if pipeline.strategy == AggregationStrategy.CONDITIONAL_STACKING else "fallback_mean"
     )
     logger.warning(
         # The floor ACTUALLY applied, not the static constant: on a close-limited
@@ -242,7 +239,7 @@ async def _targeted_research_for_crux(
             question.id_of_question,
         )
         return ""
-    except Exception:  # HARNESS-SCAN-EXEMPT-broad-except  # enrichment-only; degrade to base research
+    except (RuntimeError, openai.APIError):
         pipeline.counters.conditional_stacking_crux_failures += 1
         logger.exception("Disagreement crux extraction failed, skipping targeted research")
         return ""
@@ -254,7 +251,7 @@ async def _targeted_research_for_crux(
             run_targeted_search(crux, question.question_text, is_benchmarking=is_benchmarking),
             timeout=_enrichment_timeout(NATIVE_SEARCH_WALL_TIMEOUT, time_budget),
         )
-    except Exception:  # HARNESS-SCAN-EXEMPT-broad-except  # enrichment-only; degrade to base research
+    except (TimeoutError, RuntimeError, openai.APIError):
         pipeline.counters.conditional_stacking_search_failures += 1
         logger.exception("Targeted search failed, proceeding with base research only")
         return ""
@@ -314,7 +311,7 @@ def _record_conditional_skip(
     if skip_reason == "spread_undefined":
         logger.warning(
             "Conditional stacking SKIPPED: spread was UNMEASURABLE for question %s "
-            "(see the SPREAD_UNDEFINED warning above); routing to MEDIAN without a "
+            "(see the SPREAD_UNDEFINED warning above); routing to MEAN without a "
             "disagreement measurement",
             qid,
         )

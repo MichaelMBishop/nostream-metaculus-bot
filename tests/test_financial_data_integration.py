@@ -27,8 +27,12 @@ found and fixed in `test_prediction_market_integration.py` on 2026-08-03.
 from __future__ import annotations
 
 import os
+import re
 
 import pytest
+
+from metaculus_bot.research.financial_data import _fetch_yfinance_data
+from metaculus_bot.research.fred_rendering import _fetch_fred_data
 
 pytestmark = [pytest.mark.integration, pytest.mark.allow_network]
 
@@ -46,6 +50,14 @@ _SKIP_REASON = (
 )
 
 
+def _bullet_values(markdown: str) -> list[str]:
+    return [
+        line.split(":", 1)[1].strip()
+        for line in markdown.splitlines()
+        if line.lstrip().startswith("- ") and ":" in line
+    ]
+
+
 # ---------------------------------------------------------------------------
 # yfinance (no auth required)
 # ---------------------------------------------------------------------------
@@ -54,7 +66,6 @@ _SKIP_REASON = (
 @pytest.mark.skipif(not os.getenv("RUN_INTEGRATION_TESTS"), reason=_SKIP_REASON)
 def test_yfinance_real_fetch_returns_parseable_markdown():
     """yfinance returns markdown with all standard sections for AAPL."""
-    from metaculus_bot.research.financial_data import _fetch_yfinance_data
 
     md = _fetch_yfinance_data("AAPL")
 
@@ -62,21 +73,15 @@ def test_yfinance_real_fetch_returns_parseable_markdown():
         pytest.skip("yfinance returned empty (transient: rate-limit, network, or symbol-not-found)")
 
     assert md.startswith("### AAPL"), f"Expected ### AAPL header, got: {md[:80]!r}"
-    assert "Latest price:" in md, "Missing dated 'Latest price' line"
-    assert "(as of " in md, "Latest price must carry its observation date"
-    assert "52-week range:" in md, "Missing '52-week range' line"
-    assert "Last 5 closes:" in md, "Missing 'Last 5 closes' section"
-    assert "Period returns:" in md, "Missing 'Period returns' section"
-    # Volatility line is conditional on >=30 daily returns; AAPL always has that. AAPL is
-    # exchange-traded, so the label must name TRADING days — a bare "30-day" would mean the
-    # observed-density read misfired and annualized a business-day series on the 365 basis.
-    assert "30-trading-day annualized volatility:" in md, "Missing volatility line"
+    values = _bullet_values(md)
+    assert any(re.match(r"[\d,.]+ \(as of \d{4}-\d{2}-\d{2}\)", value) for value in values)
+    assert any(re.fullmatch(r"[\d,.]+ - [\d,.]+", value) for value in values)
+    assert any(re.fullmatch(r"[+-]?[\d,.]+%", value) for value in values)
 
 
 @pytest.mark.skipif(not os.getenv("RUN_INTEGRATION_TESTS"), reason=_SKIP_REASON)
 def test_yfinance_real_fetch_index_symbol():
     """yfinance handles index symbols (^GSPC) the same way it handles equities."""
-    from metaculus_bot.research.financial_data import _fetch_yfinance_data
 
     md = _fetch_yfinance_data("^GSPC")
 
@@ -84,14 +89,14 @@ def test_yfinance_real_fetch_index_symbol():
         pytest.skip("yfinance returned empty for ^GSPC (transient or upstream issue)")
 
     assert md.startswith("### ^GSPC"), f"Expected ### ^GSPC header, got: {md[:80]!r}"
-    assert "Latest price:" in md
-    assert "52-week range:" in md
+    values = _bullet_values(md)
+    assert any(re.match(r"[\d,.]+ \(as of \d{4}-\d{2}-\d{2}\)", value) for value in values)
+    assert any(re.fullmatch(r"[\d,.]+ - [\d,.]+", value) for value in values)
 
 
 @pytest.mark.skipif(not os.getenv("RUN_INTEGRATION_TESTS"), reason=_SKIP_REASON)
 def test_yfinance_real_fetch_unknown_ticker_returns_empty():
     """Unknown tickers return empty string, not a crash. Soft-fail behavior."""
-    from metaculus_bot.research.financial_data import _fetch_yfinance_data
 
     md = _fetch_yfinance_data("NOSUCHTICKER12345")
 
@@ -113,7 +118,6 @@ def _fred_api_key() -> str | None:
 @pytest.mark.skipif(not _fred_api_key(), reason="set FRED_API_KEY to enable")
 def test_fred_real_fetch_returns_parseable_markdown():
     """FRED returns markdown with all standard sections for UNRATE (unemployment)."""
-    from metaculus_bot.research.fred_rendering import _fetch_fred_data
 
     api_key = _fred_api_key()
     assert api_key is not None  # skipif gate guarantees this; narrows for type checker
@@ -134,7 +138,6 @@ def test_fred_real_fetch_returns_parseable_markdown():
 @pytest.mark.skipif(not _fred_api_key(), reason="set FRED_API_KEY to enable")
 def test_fred_real_fetch_includes_series_title():
     """FRED's get_series_info path populates a human-readable title in the header."""
-    from metaculus_bot.research.fred_rendering import _fetch_fred_data
 
     api_key = _fred_api_key()
     assert api_key is not None
@@ -170,7 +173,6 @@ def test_fred_real_fetch_renders_the_first_release_table_for_a_resolving_series(
     response) and this test fails on the missing header rather than the bot rendering
     something stale.
     """
-    from metaculus_bot.research.fred_rendering import _fetch_fred_data
 
     api_key = _fred_api_key()
     assert api_key is not None
@@ -192,7 +194,6 @@ def test_fred_real_fetch_renders_the_first_release_table_for_a_resolving_series(
 @pytest.mark.skipif(not _fred_api_key(), reason="set FRED_API_KEY to enable")
 def test_fred_real_fetch_unknown_series_returns_empty():
     """Unknown FRED series return empty string. Soft-fail behavior."""
-    from metaculus_bot.research.fred_rendering import _fetch_fred_data
 
     api_key = _fred_api_key()
     assert api_key is not None

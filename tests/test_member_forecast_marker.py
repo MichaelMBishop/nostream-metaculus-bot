@@ -17,6 +17,7 @@ Three layers, deliberately:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import math
@@ -48,6 +49,8 @@ from metaculus_bot.member_forecast import (
     ELICITATION_PMF,
     MEMBER_FORECAST_ROLE_MEMBER,
     MEMBER_FORECAST_ROLE_STACKER,
+    continuation_cache_usage,
+    forecast_method,
     format_member_forecast_marker,
     format_numeric_aggregate_marker,
     option_vector,
@@ -58,14 +61,13 @@ from metaculus_bot.numeric.config import STANDARD_PERCENTILES, grid_step_constra
 from metaculus_bot.numeric.discrete_snap import OutcomeTypeResult
 from metaculus_bot.simple_types import OptionProbability
 from metaculus_bot.value_extraction import ExtractionOutcome, McForecast, extract_mc
-from scripts.telemetry.markers import MARKER_SPECS, parse_log_text
+from scripts.telemetry.markers import parse_log_text
 from tests.conftest import make_mock_numeric_question
 
 QID = 44874
 MODEL = "openrouter/openai/gpt-5.6-sol"
 PFX = "2026-09-02 14:23:01,123 - metaculus_bot.forecaster_runners - INFO - "
 
-_SPEC = next(spec for spec in MARKER_SPECS if spec.name == "member_forecast")
 _MC_OPTIONS = ["Option 0", "Option 1", "Option 2"]
 
 # Thirteen declared pairs on the canonical set, with the float noise sanitize leaves behind.
@@ -144,8 +146,29 @@ class TestFormatter:
             question_id=QID, model=MODEL, role=MEMBER_FORECAST_ROLE_MEMBER, qtype="binary", raw=0.005, published=0.02
         )
         assert (
-            line == f"MEMBER_FORECAST: question={QID} model={MODEL} role=member qtype=binary raw=0.005 published=0.02"
+            line
+            == f"MEMBER_FORECAST: question={QID} model={MODEL} role=member qtype=binary raw=0.005 published=0.02 forecast_method=single_call"
         )
+
+    def test_continuation_line_carries_cache_token_counts(self):
+        usage_token = continuation_cache_usage.set({"cache_read_tokens": 31, "cache_write_tokens": 47})
+        method_token = forecast_method.set("continuation")
+        try:
+            line = format_member_forecast_marker(
+                question_id=QID,
+                model=MODEL,
+                role=MEMBER_FORECAST_ROLE_MEMBER,
+                qtype="binary",
+                raw=0.42,
+                published=0.42,
+            )
+        finally:
+            forecast_method.reset(method_token)
+            continuation_cache_usage.reset(usage_token)
+        assert line.endswith("forecast_method=continuation cache_read_tokens=31 cache_write_tokens=47")
+        record = _harvest(line)
+        assert record["cache_read_tokens"] == 31
+        assert record["cache_write_tokens"] == 47
 
     def test_mc_vectors_are_compact_json_with_no_whitespace(self):
         line = format_member_forecast_marker(
@@ -156,7 +179,9 @@ class TestFormatter:
             raw=[0.9, 0.005, 0.095],
             published=[0.891, 0.01, 0.099],
         )
-        assert line.endswith("qtype=multiple_choice raw=[0.9,0.005,0.095] published=[0.891,0.01,0.099]")
+        assert line.endswith(
+            "qtype=multiple_choice raw=[0.9,0.005,0.095] published=[0.891,0.01,0.099] forecast_method=single_call"
+        )
 
     def test_numeric_pairs_keep_the_declared_decimal_percentile(self):
         line = format_member_forecast_marker(
@@ -225,7 +250,7 @@ class TestFormatter:
             published=percentile_pairs(_SANITIZED[:2]),
             out_of_range=(0.002, 0.0375),
         )
-        assert with_tails.endswith(" oor_low=0.002000 oor_high=0.037500")
+        assert with_tails.endswith(" oor_low=0.002000 oor_high=0.037500 forecast_method=single_call")
         without = format_member_forecast_marker(
             question_id=QID, model=MODEL, role=MEMBER_FORECAST_ROLE_MEMBER, qtype="binary", raw=0.005, published=0.02
         )
@@ -233,7 +258,7 @@ class TestFormatter:
 
     def test_a_pmf_line_ends_with_the_elicitation_field_after_the_tails(self):
         """On a per-bin line ``raw`` and ``published`` are the platform's N + 2 vector, and the
-        field that says so comes LAST, after the tails, so every older consumer reads the same
+        field that says so comes after the tails, so every older consumer reads the same
         positions it always did and a new one reads ``elicitation`` before interpreting ``raw``."""
         line = format_member_forecast_marker(
             question_id=651,
@@ -246,7 +271,7 @@ class TestFormatter:
             elicitation=ELICITATION_PMF,
         )
         assert line.startswith(f"MEMBER_FORECAST: question=651 model={MODEL} role=member qtype=date raw=[0.0,")
-        assert line.endswith(" oor_low=0.000000 oor_high=0.000000 elicitation=pmf")
+        assert line.endswith(" oor_low=0.000000 oor_high=0.000000 elicitation=pmf forecast_method=single_call")
         assert json.loads(line.split(" raw=", 1)[1].split(" ", 1)[0]) == _PMF_RAW
         assert len(json.loads(line.split(" published=", 1)[1].split(" ", 1)[0])) == _PMF_BINS + 2
 
@@ -262,7 +287,6 @@ class TestFormatter:
             out_of_range=(0.002, 0.0375),
         )
         assert "elicitation" not in line
-        assert ELICITATION_PMF == "pmf"
 
     def test_numeric_aggregate_marker_names_grid_tails_and_method(self):
         line = format_numeric_aggregate_marker(
@@ -288,7 +312,7 @@ class TestFormatter:
         """Written on EVERY numeric and date question, so the combine rule is auditable per question:
         a caller cannot leave it out."""
         with pytest.raises(TypeError, match="method"):
-            format_numeric_aggregate_marker(  # type: ignore[call-arg]
+            inspect.signature(format_numeric_aggregate_marker).bind(
                 question_id=651,
                 qtype="date",
                 cdf_size=13,
@@ -320,9 +344,26 @@ class TestRoundTripThroughMarkerSpec:
         assert rec["qid_kind"] == "question_id"
         assert rec["model"] == MODEL
         assert rec["role"] == "member"
+        assert rec["forecast_method"] == "single_call"
         assert rec["qtype"] == qtype
         assert json.loads(rec["raw"]) == raw
         assert json.loads(rec["published"]) == published
+
+    @pytest.mark.parametrize("method", ["continuation", "single_call", "fallback"])
+    def test_forecast_method_survives_harvesting(self, method):
+        token = forecast_method.set(method)
+        try:
+            line = format_member_forecast_marker(
+                question_id=QID,
+                model=MODEL,
+                role=MEMBER_FORECAST_ROLE_MEMBER,
+                qtype="binary",
+                raw=0.3,
+                published=0.3,
+            )
+        finally:
+            forecast_method.reset(token)
+        assert _harvest(line)["forecast_method"] == method
 
     def test_a_pmf_line_round_trips_with_its_elicitation_and_tails(self):
         rec = _harvest(
@@ -380,7 +421,18 @@ class TestRoundTripThroughMarkerSpec:
         )
         assert rec["raw"] == "0.005"
         assert rec["published"] == "0.02"
-        assert _SPEC.raw_fields == frozenset({"raw", "published"})
+        numeric = _harvest(
+            format_member_forecast_marker(
+                question_id=QID,
+                model=MODEL,
+                role=MEMBER_FORECAST_ROLE_MEMBER,
+                qtype="numeric",
+                raw=[[0.5, 25]],
+                published=[[0.5, 25]],
+                stated_tails={"prob_above_upper_bound": 0.04},
+            )
+        )
+        assert json.loads(numeric["stated_tails"]) == {"prob_above_upper_bound": 0.04}
 
     def test_stacker_role_and_line_timestamp_harvest(self):
         rec = _harvest(
@@ -458,12 +510,10 @@ class TestDeclaredVectorLeavesTheLadder:
         assert min(option_vector(outcome.value.option_list)) >= MC_PROB_MIN
 
     @pytest.mark.asyncio
-    async def test_llm_rung_strict_path_carries_the_parser_probabilities_after_the_ft_clamp(self):
-        """The strict ``PredictedOptionList`` sub-path is tried FIRST on the LLM rung and is the
-        one place ``raw`` is not genuinely pre-clamp: the parser decodes straight into an ft
-        model, whose validator clamps into [0.01, 0.99] and renormalises on construction, so
-        the declared vector is the parser's output AFTER that clamp. Pinned so a change in
-        what the archive means on this sub-path is a failing test, not a silent shift."""
+    async def test_llm_rung_strict_path_declares_what_the_parser_returned(self):
+        """The strict ``PredictedOptionList`` sub-path is tried FIRST on the LLM rung. forecasting-tools
+        leaves options of 0.001 and up as they are, so ``declared_probs`` is the parser's own ballot
+        and only the published list carries our floor."""
         strict = PredictedOptionList(
             predicted_options=[
                 PredictedOption(option_name="option 2", probability=0.002),
@@ -471,16 +521,12 @@ class TestDeclaredVectorLeavesTheLadder:
                 PredictedOption(option_name="OPTION 1", probability=0.003),
             ]
         )
-        ft_clamped = {o.option_name: o.probability for o in strict.predicted_options}
-        assert ft_clamped["Option 0"] != 0.995  # ft's construction clamp already moved the parser's values
         with patch("metaculus_bot.value_extraction.parse_structured", new=AsyncMock(return_value=strict)):
             outcome = await extract_mc("no block here", _MC_OPTIONS, cast("GeneralLlm", MagicMock(model="parser")))
 
         assert outcome.rung == "llm"
         assert [o.option_name for o in outcome.value.option_list.predicted_options] == _MC_OPTIONS
-        # Question-option order, and the ft-clamped values rather than the 0.995/0.003/0.002 handed in.
-        assert outcome.value.declared_probs == [ft_clamped["Option 0"], ft_clamped["OPTION 1"], ft_clamped["option 2"]]
-        assert outcome.value.declared_probs != [0.995, 0.003, 0.002]
+        assert outcome.value.declared_probs == pytest.approx([0.995, 0.003, 0.002])
         assert min(option_vector(outcome.value.option_list)) >= MC_PROB_MIN
 
 

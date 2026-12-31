@@ -2,10 +2,17 @@ import asyncio
 import logging
 import os
 import sys
+import time
+from collections import Counter
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
+import httpx
 import litellm.exceptions
+import openai
 from forecasting_tools import GeneralLlm
+from litellm.types.utils import Message
 
 from metaculus_bot.constants import (
     CREDIT_ALERT_RESUME_DATE,
@@ -16,6 +23,7 @@ from metaculus_bot.constants import (
     gemini_use_donated_openrouter_key,
 )
 from metaculus_bot.credit_telemetry import (
+    DIRECT_KEY_ALIAS,
     DONATED_KEY_ALIAS,
     DONATED_KEY_PROBE_TIMEOUT_S,
     PERSONAL_KEY_ALIAS,
@@ -24,7 +32,7 @@ from metaculus_bot.credit_telemetry import (
     llm_call_metadata,
     plain_llm_key_alias,
 )
-from metaculus_bot.llm_retry import llm_status_code
+from metaculus_bot.llm_retry import TRANSIENT_RETRY_MAX_ELAPSED_S, llm_status_code
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -131,6 +139,12 @@ def reset_donated_404_fallback_count() -> None:
 
 # Every donated-to-personal fallback, all causes: the alerting input. See docs/operations.md "The fallback counters".
 _generic_key_fallback_count: int = 0
+fallback_owner: ContextVar[tuple[int, str] | None] = ContextVar("fallback_owner", default=None)
+_fallback_owner_counts: Counter[tuple[int, str] | None] = Counter()
+
+
+def fallback_owner_counts() -> Counter[tuple[int, str] | None]:
+    return _fallback_owner_counts.copy()
 
 
 def get_generic_key_fallback_count() -> int:
@@ -142,6 +156,7 @@ def reset_generic_key_fallback_count() -> None:
     """Reset the counter to zero. Used by tests; not for production code."""
     global _generic_key_fallback_count  # noqa: PLW0603  # module-global run counter is the design (AGENTS.md)
     _generic_key_fallback_count = 0
+    _fallback_owner_counts.clear()
 
 
 # Credit-caused subset, subtracted only while alerting is suppressed. See docs/operations.md "The fallback counters".
@@ -163,7 +178,7 @@ def reset_credit_key_fallback_count() -> None:
 DONATED_KEY_PROVIDERS: frozenset[str] = frozenset({"openai", "anthropic", "google"})
 
 # TODO(gemini-3.1-pro-donated): pinned to the personal key; see docs/operations.md "The Google blocklist".
-DONATED_KEY_BLOCKED_GOOGLE_MODELS: frozenset[str] = frozenset({"gemini-3.1-pro"})
+DONATED_KEY_BLOCKED_GOOGLE_MODELS: frozenset[str] = frozenset({"gemini-3.1-pro", "gemini-4-argon", "gemini-4-carbon"})
 
 
 def should_route_via_donated_key(model: str) -> bool:
@@ -381,6 +396,7 @@ async def record_donated_key_fallback(model: str, exc: Exception) -> None:
     # No await below: the increments are only bytecode-atomic, so a checkpoint would lose events.
     global _generic_key_fallback_count  # noqa: PLW0603  # no await below; increments stay bytecode-atomic
     _generic_key_fallback_count += 1
+    _fallback_owner_counts[fallback_owner.get()] += 1
     if suppressible:
         global _credit_key_fallback_count  # noqa: PLW0603  # no await below; increments stay bytecode-atomic
         _credit_key_fallback_count += 1
@@ -408,7 +424,46 @@ async def record_donated_key_fallback(model: str, exc: Exception) -> None:
         )
 
 
-class FallbackOpenRouterLlm(GeneralLlm):
+@dataclass(frozen=True, slots=True)
+class MultimodalPrompt:
+    prompt: str
+    images: tuple[tuple[str, str], ...]
+    system_prompt: str | None = None
+
+
+class MultimodalLlm(GeneralLlm):
+    async def invoke(self, prompt: Any, system_prompt: str | None = None) -> str:
+        if isinstance(prompt, MultimodalPrompt):
+            prompt = MultimodalPrompt(prompt.prompt, prompt.images, system_prompt)
+            response = await self._invoke_with_request_cost_time_and_token_limits_and_retry(prompt)
+            return response.data
+        return await super().invoke(prompt, system_prompt)
+
+    def model_input_to_message(self, user_input: Any, system_prompt: str | None = None) -> Any:
+        if not isinstance(user_input, MultimodalPrompt):
+            return super().model_input_to_message(user_input, system_prompt)
+        system_prompt = system_prompt if system_prompt is not None else user_input.system_prompt
+        messages: list[dict[str, Any]] = []
+        if system_prompt is not None:
+            messages.append({"role": "system", "content": system_prompt})
+        parts: list[dict[str, Any]] = [{"type": "text", "text": user_input.prompt}]
+        parts.extend(
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}", "detail": detail}}
+            for data, detail in user_input.images
+        )
+        messages.append({"role": "user", "content": parts})
+        return messages
+
+    def _answer_from_reasoning_content(self, message: Message) -> str | None:
+        """Keep a reply that holds only reasoning a failure, so it is retried instead of read as a forecast.
+
+        Since 0.3.x forecasting-tools returns the reasoning text as the answer when a model spends its
+        whole budget thinking. Our callers would parse and publish that text.
+        """
+        return None
+
+
+class FallbackOpenRouterLlm(MultimodalLlm):
     """A GeneralLlm wrapper that prefers a Metaculus-donated OpenRouter key, falling back to the
     operator's general key on credential/credit/allowed-providers errors. Used for models routed
     through providers covered by the donated key (see ``DONATED_KEY_PROVIDERS``).
@@ -431,14 +486,14 @@ class FallbackOpenRouterLlm(GeneralLlm):
             model=model, api_key=primary_api_key, metadata=llm_call_metadata(role, DONATED_KEY_ALIAS), **kwargs
         )
         self._secondary_llm: GeneralLlm | None = (
-            GeneralLlm(
+            MultimodalLlm(
                 model=model, api_key=secondary_api_key, metadata=llm_call_metadata(role, PERSONAL_KEY_ALIAS), **kwargs
             )
             if secondary_api_key
             else None
         )
 
-    async def invoke(self, prompt: Any, system_prompt: str | None = None) -> str:  # type: ignore[override]
+    async def invoke(self, prompt: Any, system_prompt: str | None = None) -> str:
         """Try the donated key, then the personal key when the failure is key-scoped.
 
         ``system_prompt`` is threaded through both key paths, so it survives a fallback unchanged
@@ -448,7 +503,7 @@ class FallbackOpenRouterLlm(GeneralLlm):
         """
         try:
             return await self._invoke_once_using_primary(prompt, system_prompt)
-        except Exception as e:
+        except Exception as e:  # HARNESS-SCAN-EXEMPT-broad-except: classify any provider error before the key swap
             # Re-record with the real slug; duplicates are harmless, cli.py only checks non-empty.
             _record_deprecation_if_matched(self.model, str(e))
             if self._secondary_llm is not None and should_retry_with_general_key(e):
@@ -464,6 +519,63 @@ class FallbackOpenRouterLlm(GeneralLlm):
         if self._secondary_llm is None:
             raise RuntimeError("No secondary key configured for fallback")
         return await self._secondary_llm.invoke(prompt, system_prompt)
+
+
+def direct_anthropic_failure_reason(exc: Exception) -> str | None:
+    """Classify failures for which another provider can serve the same call."""
+    status = llm_status_code(exc)
+    message = _without_prompt_echo(str(exc).lower())
+    if status == 400 and any(
+        cue in message for cue in ("credit balance is too low", "you have reached your specified")
+    ):
+        return "credit"
+    if _is_credit_failure(status, message):
+        return "credit"
+    if status in (401, 403):
+        return "auth"
+    if status == 429:
+        return "rate_limit"
+    if status is not None and 500 <= status <= 599:
+        return "server"
+    return None
+
+
+class DirectAnthropicFallbackLlm(MultimodalLlm):
+    """Try Anthropic directly, falling back to the same OpenRouter member on fast failures."""
+
+    def __init__(self, openrouter_llm: GeneralLlm, direct_model: str, api_key: str, role: str) -> None:
+        super().__init__(model=openrouter_llm.model)
+        self._openrouter_llm = openrouter_llm
+        self._direct_llm = MultimodalLlm(
+            model=direct_model,
+            api_key=api_key,
+            reasoning_effort=openrouter_llm.litellm_kwargs["reasoning"]["effort"],
+            allowed_tries=1,
+            timeout=openrouter_llm.litellm_kwargs["timeout"],
+            max_tokens=openrouter_llm.litellm_kwargs["max_tokens"],
+            metadata=llm_call_metadata(role, DIRECT_KEY_ALIAS),
+        )
+
+    async def invoke(self, prompt: Any, system_prompt: str | None = None) -> str:
+        started = time.monotonic()
+        try:
+            result = await self._direct_llm.invoke(prompt, system_prompt)
+        except (TimeoutError, httpx.TimeoutException, litellm.exceptions.Timeout):
+            raise
+        except (
+            openai.APIError,
+            httpx.HTTPError,
+            OSError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
+            reason = direct_anthropic_failure_reason(exc) or "other"
+            if time.monotonic() - started >= TRANSIENT_RETRY_MAX_ELAPSED_S:
+                raise
+            logger.warning("ANTHROPIC_FORECAST_ROUTE: model=%s route=fallback reason=%s", self.model, reason)
+            return await self._openrouter_llm.invoke(prompt, system_prompt)
+        logger.info("ANTHROPIC_FORECAST_ROUTE: model=%s route=direct reason=success", self.model)
+        return result
 
 
 def build_llm_with_openrouter_fallback(model: str, *, role: str | None = None, **kwargs: Any) -> GeneralLlm:
@@ -493,7 +605,7 @@ def build_llm_with_openrouter_fallback(model: str, *, role: str | None = None, *
         # Else fall back to whichever key is available (no runtime fallback possible)
         api_key = special_key or general_key
         key_alias = DONATED_KEY_ALIAS if special_key else PERSONAL_KEY_ALIAS
-        return GeneralLlm(model=model, api_key=api_key, metadata=llm_call_metadata(role, key_alias), **kwargs)
+        return MultimodalLlm(model=model, api_key=api_key, metadata=llm_call_metadata(role, key_alias), **kwargs)
 
     # Every other slug: keyless, so litellm reads OPENROUTER_API_KEY from the environment.
-    return GeneralLlm(model=model, metadata=llm_call_metadata(role, plain_llm_key_alias(model)), **kwargs)
+    return MultimodalLlm(model=model, metadata=llm_call_metadata(role, plain_llm_key_alias(model)), **kwargs)

@@ -96,9 +96,8 @@ jobs:
           PYTHONUNBUFFERED: '1'
           FORECAST_RUN_STATUS_PATH: run_logs/status.json
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }} # replace this with the name of the variable under which you stored your own Metaculus token
-          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
-          # Exa semantic search (gap-fill v2's search_web tool; also the legacy
-          # SmartSearcher fallback path). Secret name is lowercase exa_key
+          # Exa search for agentic gap-fill v2's search_web tool only. Secret
+          # name is lowercase exa_key
           # (funded 2026-07-16).
           EXA_API_KEY: ${{ secrets.exa_key }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -138,14 +137,8 @@ jobs:
           # (DONATED_KEY_BLOCKED_GOOGLE_MODELS blocklist; no donated attempt, no
           # 429) pending the Metaculus BYOK fix.
           GEMINI_USE_DONATED_OPENROUTER_KEY: 'true'
-          # Second-pass gap-fill: analyzer identifies gaps in first-pass research,
-          # parallel grounded Gemini searches resolve each. Fails soft.
-          GAP_FILL_ENABLED: 'true'
-          # Agentic gap-fill v2 (bounded research loop; runs concurrently with
-          # v1 when both are on). ON since 2026-07-17 after smoke + blind driver
-          # eval + Exa confirmation; v1 stays on for an overlap window.
-          # FORK: off 2026-09-28 to save spend while credits are short. No Exa key for its
-          # search_web tool; its driver alone was $0.40 of a $1.58 question.
+          # Agentic gap-fill research.
+          # FORK: off since 2026-09-28 to save spend (FORK.md).
           GAP_FILL_V2_ENABLED: 'false'
           # Probabilistic tools post-processor: deterministic probability math
           # injected into per-forecaster rationales and the stacker's view.

@@ -8,8 +8,8 @@ Metaculus id space its `question=` reference lives in (`post_id` or `question_id
 markers with no question ref). `parse_log_text` walks every line of a run log and matches it
 against every spec's regex with `re.search`, so a spec does not care what prefix the logging
 formatter puts before the message: the production format is
-`%(asctime)s - %(name)s - %(levelname)s - %(message)s` and the ablation harness's is
-`%(asctime)s %(levelname)s %(name)s | %(message)s`, and both parse against the same regexes.
+`%(asctime)s - %(name)s - %(levelname)s - %(message)s`; historical run logs with other prefixes
+also parse against the same regexes.
 Marker tokens are mutually exclusive on one line: the parser breaks on the first spec that
 matches, so no line is double-counted.
 
@@ -25,20 +25,29 @@ incidents behind the design.
 |---|---|---|
 | `EXTRACTION_RUNG` | `value_extraction.py:_log_extraction` | Per-forecast extraction-rung outcome. `qtype` is the block type: a question type, or `pmf` for the per-bin block a Mantic enumerable grid is elicited with since 2026-09-09. The question's own type rides the `MEMBER_FORECAST` line with the same `question` and `model`. |
 | `BLOCK_FALLBACK` | `value_extraction.py:_run_ladder` | Per-forecast fallback record, only when the winning value came from a candidate other than the first the best-first walk tried. |
-| `GAP_FILL_V2` | `research/agentic/loop.py:_log_completion` | Per-question gap-fill v2 agentic loop completion counters, including image tool calls in `tool_calls`. |
-| `GHOST_PRE` / `GHOST_PRE_JSON` | `research/agentic/loop.py:_set_research_plan_tool` | Pre-research ghost snapshot (the counterpart to `GHOST_FORECAST` taken before research starts) and its JSON companion. |
-| `GHOST_FORECAST` / `GHOST_FORECAST_JSON` | `research/agentic/loop.py:_run_ghost_phase` | Concluding ghost-forecast summary and its full-fidelity JSON companion. |
-| `GHOST_FORECAST_V1` / `GHOST_FORECAST_V1_JSON` | `research/agentic/loop.py:run_ghost_v1`, issued from `research/gap_fill_stages.py` | The same ghost re-asked with gap-fill v1's section in its brief, once both passes have landed; the plain ghost's shapes under a `_V1` token. |
+| `RESEARCH_LOOP_FALLBACK` | `research/agentic_gap_fill.py` | The primary loop failed and the fallback ran or was skipped for budget. |
+| `ANTHROPIC_FORECAST_ROUTE` | `fallback_openrouter.py:DirectAnthropicFallbackLlm` | Each direct Anthropic forecaster success, or its switch to OpenRouter. |
+| `ANTHROPIC_RESEARCH_ROUTE` | `research/agentic/llm.py:build_default_llm_call` | A research conversation switched from direct Anthropic to OpenRouter, and why. |
+| `MANTIC_SOLO_FALLBACK` | `forecaster.py` | The sole Mantic member failed and the substitute was invoked. |
+| `RESEARCH_SESSION` | `research/agentic/loop.py:_log_completion` | One research attempt including its stop reason and prior availability. |
+| `RESEARCH_TOOL_FAILURE` | `research/agentic_gap_fill.py` | Per failed research tool, including whether the loop produced a report. |
+| `GAP_FILL_V2` | Historical | Counters for the retired structured research loop. |
+| `RESOLUTION_IMAGE_CACHE_MISS` | `research/agentic_gap_fill.py:resolution_image_views` | A resolution-source image could not be attached because its bytes were absent from the run cache; `url` identifies the source. |
+| `GHOST_PRE` / `GHOST_PRE_JSON` | `research/agentic/loop.py:_private_forecast` | The JSON event carries the private initial estimate. The summary event is historical. |
+| `GHOST_FORECAST` / `GHOST_FORECAST_JSON` | `research/agentic/loop.py:_run_ghost_phase` | Historical concluding ghost-forecast summary and its full-fidelity JSON companion (retired). |
+| `GHOST_FORECAST_V1` / `GHOST_FORECAST_V1_JSON` | `research/agentic/loop.py:run_ghost_v1`, issued from `research/gap_fill_stages.py` | Historical v1 ghost with the plain ghost shapes under a `_V1` token (retired). |
 | `AGENTIC_FETCH_THROTTLED` | `research/agentic/tools.py:_throttled_fetch_outcome` | Per-fetch: a host answered the gap-fill v2 ladder with a rate-limit interstitial under HTTP 200. |
 | `AGENTIC_FETCH_LOCAL_DOC` | `research/agentic/local_document.py:log_local_document_read` | Per-document: the gap-fill v2 loop served held PDF or page text locally instead of paying for a Gemini `url_context` call. |
 | `AGENTIC_URLCONTEXT_ROBOTS_SKIP` | `research/agentic/tools.py` | Per-URL: the gap-fill v2 paid document read was skipped before spending anything, because robots.txt disallows `Google-Extended`. |
 | `OPEN_BOUND_PILING` | `numeric/diagnostics.py:log_open_bound_piling_diagnostics` | Per-forecaster open-bound piling on a numeric declaration. |
 | `CLOSE_MARGIN` | `close_margin.py:format_close_margin_marker`, emitted from `forecaster.py` at submit time | Per-question submit-time close margin. |
 | `MARKET_RANKING` | `research/prediction_market.py:_log_ranking_telemetry` | Per-question ranked market-retrieval outcome. |
+| `KALSHI_CATALOGUE` (matches the log line `Kalshi catalogue:`) | `research/market_retrieval/venues/kalshi.py:kalshi_prefetch_events` | Per-scan Kalshi catalogue outcome and how much of the rate allowance other callers spent. |
 | `MARKET_CHILD_RENDER` | `research/prediction_market.py:_log_child_render_telemetry` | Per-question multi-outcome child-render accounting. |
 | `MARKET_RANKING_DEGRADED` | `research/prediction_market.py:_rank_pool` | Per-question ranker fail-open, and why. |
 | `MARKET_TIER_CAPPED` | `research/prediction_market.py:_log_tier_caps` | Per-question staleness tier cap. |
 | `NUMERIC_DEGENERATE_DECLARATION` | `numeric/pipeline.py:_apply_jitter_and_clamp` | Per-forecaster point-mass numeric declaration. |
+| `NUMERIC_STATED_TAIL` | `forecaster_runners.py` | Per-member, per-open-bound stated tail probability, its handling, conflicting percentile count, and constructed mass. |
 | `NUMERIC_AGGREGATE_GRID_MISMATCH` | `numeric/utils.py:aggregate_numeric` | Per-model CDF whose grid length disagreed with the question's. |
 | `CDF_MAXSTEP_CLIP` | `numeric/pchip_cdf.py:safe_cdf_bounds` | Per-CDF-build max-step clip. |
 | `PERCENTILE_ROUNDTRIP` | `numeric/roundtrip.py:format_percentile_roundtrip_marker`, emitted from `forecaster_runners.py` | Drift from original stated percentile anchors to each built member CDF. |
@@ -48,6 +57,8 @@ incidents behind the design.
 | `FINANCIAL_STALE_LATEST` | `research/financial_data.py:_fetch_yfinance_data` and `research/ts_render.py:_render_single` | Per-identifier stale "latest" disclosure. |
 | `FINANCIAL_NOISE_FLAG` | `research/financial_data.py:_volatility_lines` and `research/ts_render.py:_realized_vol_lines` | Per-identifier vendor-noise disclosure. |
 | `FRED_UNKNOWN_SERIES` | `research/fred_rendering.py:_fetch_fred_data` and `research/known_api/backends.py:fred_series` | A FRED series id that does not exist, as FRED itself reports it. |
+| `YAHOO_CACHE` | `research/known_api/backends.py:yahoo_history` | A Yahoo Finance SQLite timezone-cache lock retry that recovered or exhausted its attempts. |
+| `ASKNEWS_OUT_OF_CREDITS` | `research/providers.py:mark_asknews_out_of_credits` | Once per process when AskNews reports an empty wallet. |
 | `ASKNEWS_NO_ARTICLES` | `research/providers.py:_asknews_provider` | Per-question: both AskNews phases came back empty. |
 | `RESOLUTION_SOURCE_FETCH` | `research/resolution_source.py:_log_fetch_outcome_markers` | Per-URL Tier-1 page fetch and Tier-2 Datawrapper dataset-hop outcome. |
 | `RESOLUTION_SOURCE_ESCALATION` | `research/resolution_source.py` | Per escalated-URL rung attempt. |
@@ -71,8 +82,8 @@ incidents behind the design.
 | `TIME_BUDGET_FAST_PATH` | `forecaster.py` | Per-question WARN when the close-derived budget dropped the optional research stages. |
 | `WALLCLOCK_ABORT` | `forecaster.py:_gather_predictions_with_wall_clock` | Per-question WARN when the close-derived budget ran out with forecasters still running. |
 | `RESEARCH_PHASE_DEADLINE` | `research/provider_fanout.py:await_providers_within_deadline` | Research-phase deadline WARN. |
-| `GAP_FILL_SKIPPED_FOR_BUDGET` | `research/gap_fill_stages.py` | Per-question gap-fill skip when both passes were dropped up front. |
-| `GAP_FILL_CUT_FOR_BUDGET` (matches `GAP_FILL_V1_CUT_FOR_BUDGET` / `GAP_FILL_V2_CUT_FOR_BUDGET`) | `research/gap_fill_stages.py` | Per-question mid-phase gap-fill cut. |
+| `GAP_FILL_SKIPPED_FOR_BUDGET` | `research/gap_fill_stages.py` | Per-question skip when agentic research is dropped up front. |
+| `GAP_FILL_CUT_FOR_BUDGET` (matches `GAP_FILL_V1_CUT_FOR_BUDGET` / `GAP_FILL_V2_CUT_FOR_BUDGET`) | `research/gap_fill_stages.py` | Per-question mid-phase gap-fill cut; V1 is historical. |
 | `PAID_PERSONAL_KEY_FALLBACK` (matches the log line `PAID PERSONAL-KEY FALLBACK`) | `fallback_openrouter.py:record_donated_key_fallback` | Per-call donated-to-personal key fallback WARN. |
 | `RUN_STATUS_JSON` | `run_status.py:write_run_status_from_environment` | Exact safe structured status JSON for source, model, and publication evidence. |
 | `RUN_ALERTABLE_SUMMARY` (matches the log line `Run completed ... with N alertable ...`) | `cli.py` | The end-of-run alertable breakdown, emitted on every path. |
@@ -82,20 +93,20 @@ incidents behind the design.
 | `GEMINI_UNGROUNDED_SUPPRESSED` | `research/gemini_search.py:_format_grounded_response` | Gemini grounded-search suppression. |
 | `GEMINI_SELF_CITATION` | `research/gemini_search.py:_format_grounded_response` | Per-response self-citation verification counts, emitted before the grounded-search floor decision. |
 | `GEMINI_GROUNDING_DENSITY` | Retired parse-only spec (historical production logs; 2026-09-22) | Historical grounded-chunk density; no longer emitted after the self-citation migration. |
-| `GEMINI_UNSUPPORTED_ATTRIBUTION` | `research/gemini_search.py:_check_attributions` | The embellishment channel, per response. |
+| `GEMINI_UNSUPPORTED_ATTRIBUTION` | none (historical) | Retired 2026-12-21 with the source-name check. |
 | `GEMINI_USAGE` | `research/gemini_search.py`, `research/agentic/tool_backends.py`, `research/resolution_source.py` | Per-call google-genai token and grounded-query accounting for all three Gemini surfaces. |
 | `AGENTIC_DOCUMENT_UNGROUNDED_SUPPRESSED` | `research/agentic/tools.py:read_document` | The `read_document` twin of `GEMINI_UNGROUNDED_SUPPRESSED`. |
-| `GAP_FILL_ANALYZER_FAILED` | `research/targeted.py:run_gap_fill_pass` | Gap-fill v1's analyzer died. |
-| `GAP_FILL_V1_SEARCH_FAILED` | `research/targeted.py:run_gap_fill_pass` | Per-gap: one gap-fill v1 search died, with its error type and HTTP status. |
+| `GAP_FILL_ANALYZER_FAILED` | Historical, no longer emitted | Gap-fill v1's analyzer died. |
+| `GAP_FILL_V1_SEARCH_FAILED` | Historical, no longer emitted | Per-gap: one gap-fill v1 search died, with its error type and HTTP status. |
 | `RESEARCH_PROVIDER_FAILED` | `research/orchestrator.py:_failed_provider_result` | Per-provider: a research provider raised and was marked `errored`, with its error type and HTTP status. |
 | `LLM_RETRY` | `llm_retry.py:invoke_with_transient_retry` | Per-retry WARN: an LLM call failed and is being retried, with its error type, HTTP status and elapsed time. |
-| `GAP_FILL_V1_TRIAGE` | `research/targeted.py:run_gap_fill_pass` | Per-question gap-fill v1 triage: how many gaps the analyzer listed, how many the resolver searched, and the count dropped per reason before any spend. |
+| `GAP_FILL_V1_TRIAGE` | Historical, no longer emitted | Per-question gap-fill v1 triage: how many gaps the analyzer listed, how many the resolver searched, and the count dropped per reason before any spend. |
 | `CREDIT_BALANCE` / `CREDIT_SPEND` / `CREDIT_ROLE_SPEND` / `CREDIT_FLOOR_BREACH` | `credit_telemetry.py` | OpenRouter credit balance, spend, per-role spend, and floor-breach markers. |
 | `CREDIT_RUN_SUMMARY` | `credit_telemetry.py:log_run_summary` | Per-run, on every path: the role ledger folded to dollars per question, by key, with the run's token totals and largest prompt. |
 | `PROMPT_SIZE_ALERT` | `credit_telemetry.py:_alert_on_oversized_prompt` | Per-call WARN: one LLM call's prompt exceeded `PROMPT_TOKENS_ALERT_THRESHOLD`. |
 | `DONATED_KEY_STATE` | `credit_telemetry.py:classify_donated_key_state` | Per-run, at most once: the `/auth/key` probe's verdict on the donated key. |
 | `LITELLM_CALLBACK_DRAIN_TIMEOUT` | `credit_telemetry.py:drain_litellm_callbacks` | Per-run completeness flag on that run's `CREDIT_ROLE_SPEND` rows. |
-| `STACKER_OUTCOME` / `STACKER_SKIP_REASON` / `TOOLS_USED` / `FORECASTERS_USED` | `comment/markers.py` | HTML-comment markers injected into the published Metaculus comment; see "HTML-comment markers" below. |
+| `STACKER_OUTCOME` / `STACKER_SKIP_REASON` / `TOOLS_USED` / `FORECASTERS_USED` / `EXPLANATION_DETAIL` | `comment/markers.py` | HTML-comment markers injected into the published Metaculus comment; see "HTML-comment markers" below. |
 
 ## Numeric repair tiers, deliberately unharvested
 
@@ -114,8 +125,8 @@ marker.
 ## Parsing notes
 
 The parser matches on the marker token via `re.search`, so it is agnostic to the log-line prefix
-(the prod `%(asctime)s - %(name)s - %(levelname)s - %(message)s` format and the ablation
-`%(asctime)s %(levelname)s %(name)s | %(message)s` format both work).
+(the production `%(asctime)s - %(name)s - %(levelname)s - %(message)s` format and historical
+alternate prefixes both work).
 
 `question=` on `GAP_FILL_V2` / `GHOST_PRE` / `GHOST_PRE_JSON` / `GHOST_FORECAST` /
 `GHOST_FORECAST_JSON` comes from `log_prefix` (see `agentic_gap_fill.py`'s
@@ -169,7 +180,7 @@ current membership is one filter over the registry:
 
 ## HTML-comment markers
 
-`STACKER_OUTCOME`, `STACKER_SKIP_REASON`, and `TOOLS_USED` (with `FORECASTERS_USED`) are
+`STACKER_OUTCOME`, `STACKER_SKIP_REASON`, and `TOOLS_USED` (with `FORECASTERS_USED` and `EXPLANATION_DETAIL`) are
 `<!-- ... -->` markers injected into the published Metaculus comment, not logged to
 stdout/stderr; the framework logs only `Posted comment on post N`, never the comment body. They
 are therefore almost never present in run logs. Their durable source is the comment itself, which
@@ -207,7 +218,27 @@ prompt's block-last contract is eroding.
 unchanged. `qid_kind` is `question_id` because `value_extraction.py` emits
 `question.id_of_question`.
 
+### RESEARCH_SESSION
+
+One line per attempt. The question URL identifies the post. `pre` is recorded, missing or
+invalid. `stop` distinguishes report, briefing_only, deadline, step_limit, refusal, length,
+empty and error. Tool counts exclude the private estimate. Model, fallback configuration,
+time, cache and tool counters describe this attempt. Membership and publication have their
+own markers. A completed report alone implies neither.
+
+### RESEARCH_TOOL_FAILURE
+
+`research/agentic_gap_fill.py` emits one WARN for each failed research tool outcome after the loop
+finishes. `question` is the Metaculus question id, `tool` is the tool name, `error` is the error
+type, and `report` is `completed` when the loop returned a report or `absent` otherwise. A failed
+tool outcome does not cancel its sibling calls. Tool failures are recorded separately from loop
+exceptions. Run status uses an unsuccessful loop with tool failures as the
+`gap_fill_tool_failure` cause; this marker retains the per-tool detail.
+`qid_kind` is `question_id` because the emitter logs `question.id_of_question`.
+
 ### GAP_FILL_V2
+
+Historical only.
 
 `metaculus_bot/research/agentic/loop.py:_log_completion`. The trailing counter group
 (`provenance_rejections` through `conclude_gate_rejections`, added 2026-07-21) is optional:
@@ -216,23 +247,36 @@ would drop every one of those records on the next replace-by-run sync. Missing g
 None. `error` (added 2026-07-23) is nested one level deeper: it is always emitted alongside the
 2026-07-21 counters, so it can only appear after `conclude_gate_rejections`, and it captures
 greedily to end-of-line because it holds `repr(exc)`, which contains spaces (`error=None` on
-healthy runs). `qid_kind` is `post_id` because `agentic_gap_fill.py` emits `question.page_url`.
+healthy runs). `quote_mismatch_warnings` remains for archived-line compatibility and counted
+accepted, driver-typed quotes that failed the old text check; new text findings materialize their
+quotes from delivered evidence references, so this counter is zero for them. It does not measure
+whether the claim follows from the cited passage. `qid_kind` is `post_id` because
+`agentic_gap_fill.py` emits `question.page_url`.
+
+The optional `python_calls`, `cache_read_tokens`, `cache_write_tokens`, and `fallback_config` tail is
+additive and absent from historical lines. `python_calls` counts `run_python` tool calls;
+`cache_read_tokens` and `cache_write_tokens` total cache usage over all loop turns, including the
+concluding turn. The additive `conclusion_cache_read_tokens` and `conclusion_cache_write_tokens`
+fields report the concluding turn separately, or zero when the loop did not conclude. `fallback_config=True` means this
+loop used the fallback driver selected by the revert switch or by `RESEARCH_LOOP_FALLBACK`.
 
 ### GHOST_PRE
 
-Pre-research counterpart to the `GHOST_FORECAST` pair, emitted by
-`metaculus_bot/research/agentic/loop.py:_set_research_plan_tool` at plan-set time. `question=`
-comes from the same `log_prefix` leading group as `GAP_FILL_V2`, and the `GHOST_PRE:` token
-requires the colon so it can't collide with `GHOST_PRE_JSON` under the one-marker-per-line
-`break` in `parse_log_text` (the same mechanism that keeps `GHOST_FORECAST` and
-`GHOST_FORECAST_JSON` apart). The `GHOST_PRE` to `GHOST_FORECAST` delta measures whether v2's
-research moved its own view. `qid_kind` is `post_id` (`agentic_gap_fill.py`'s `log_prefix` is
-`question.page_url`).
+Historical summary of the initial estimate. The current loop emits only the JSON event.
 
 ### GHOST_PRE_JSON
 
-`metaculus_bot/research/agentic/loop.py:_set_research_plan_tool`. `qid_kind` is `post_id`
+`metaculus_bot/research/agentic/loop.py:_private_forecast`. `qid_kind` is `post_id`
 (`agentic_gap_fill.py`'s `log_prefix` is `question.page_url`).
+
+Pair the initial estimate with the raw continuing member in the same run after mapping post to question ID.
+For per-bin dry runs, `forecast_json` carries `bin_labels`, the ordered interior grid labels.
+The `bin_probs` object uses those labels and, for open bounds, `below_range` and `above_range`.
+Earlier per-bin records lack the ordering and cannot be paired reliably with a member's raw vector.
+Numeric and date private estimates include `prob_below_lower_bound` and `prob_above_upper_bound`,
+including null for absent or invalid declarations. The numeric member marker carries its own
+`stated_tails` JSON object, separate from constructed `oor_low` and `oor_high` masses. Older
+records lack these fields; the paired scoring report counts their incomplete tail coverage.
 
 ### GHOST_FORECAST
 
@@ -251,27 +295,16 @@ under the one-marker-per-line `break`. `qid_kind` is `post_id`.
 
 ### GHOST_FORECAST_V1
 
-`metaculus_bot/research/agentic/loop.py:run_ghost_v1`, issued by `research/gap_fill_stages.py` after
-both gap-fill passes have landed. Since 2026-09-09 the driver is asked a second private forecast whose
-brief is the plain ghost's plus gap-fill v1's section (`## Targeted Gap-Fill (second pass)`), sent on
-the loop's transcript up to, not including, the plain ghost's prompt, with the same tool list and
-`tool_choice="none"`, so it re-reads the cached prefix and never sees its own first ghost. The line
-has exactly the `GHOST_FORECAST` shape (`qtype=`, `summary=`) under the `GHOST_FORECAST_V1` token, so
-`scripts/score_ghosts.py` reads both with one parser. It is emitted only when v1's section exists on
-the question AND the plain ghost ran, so every record has a `GHOST_FORECAST` partner in the same run;
-with gap-fill v1 off there is no line. Paired with the plain ghost it measures v1's marginal value on
-the driver, the mirror of the `GHOST_PRE` to `GHOST_FORECAST` read that measures v2
-(docs/agentic_gap_fill.md "The ghost forecast"). `question=` comes from the same `log_prefix`
-mechanism, so `qid_kind` is `post_id`. The token cannot collide with `GHOST_FORECAST:` (that spec
-requires the colon right after `GHOST_FORECAST`) or with `GHOST_FORECAST_JSON:`.
+Historical: the retired gap-fill v1 second-pass ghost emitted this marker after both gap-fill passes.
+It used the same `qtype=` and `summary=` fields as `GHOST_FORECAST` and was paired with that marker
+to compare the v1 second pass with the driver's first private forecast. The archived parser still
+accepts old lines; `question=` carried a post id. The retired implementation no longer emits it.
 
 ### GHOST_FORECAST_V1_JSON
 
-The v1 ghost's full-fidelity companion, `GHOST_FORECAST_JSON`'s shape under the `_V1` token, same
-emitter; suppressed when no structured block parsed. Together with `GHOST_FORECAST_JSON` from the same
-run it is the input of the `v1_pairs` read in `scripts/score_ghosts.py`. Also written into the research
-archive as the `ghost_v1` key of the `gap_fill_v2` payload (None when the v1 ghost did not run), beside
-`ghost`. `qid_kind` is `post_id`.
+Historical: the retired gap-fill v1 second-pass ghost emitted this full-fidelity companion when its
+structured block parsed. Archived lines retain the `GHOST_FORECAST_JSON` payload shape under the `_V1`
+token, and `question=` carried a post id. The retired implementation no longer emits it.
 
 ### AGENTIC_FETCH_THROTTLED
 
@@ -305,9 +338,11 @@ and `GAP_FILL_V2` keeps its existing line shape.
 `chars` is the local text held, not the window or digest block handed to the driver, so one
 figure is comparable across both routes and against `URL_CONTEXT_SIZE_GATE_TOKENS` (`chars / 4`).
 `pages` is n/a for a page with no page structure; `passages` is n/a on a `pdf_local` line and, on a
-`digest_local` line, is the field that says whether the digest actually answered: 0 means the
-document does not discuss what was asked, which reads in the block itself as an ordinary
-successful read. No `question=`: the tool handlers run below the loop's `log_prefix` and have no
+`digest_local` line, depends on the input route. For a PDF it is the deterministic digest's
+selected-passage count; for held HTML text it is the count of grounded extractive passages. A
+value of 0 means no passage was selected or grounded for that route. It does not establish that
+the full document lacks relevant content, and the HTML digest may still return BM25 fallback
+candidates. No `question=`: the tool handlers run below the loop's `log_prefix` and have no
 question id, exactly like the throttle marker above, so a join goes through the run id.
 
 ### AGENTIC_URLCONTEXT_ROBOTS_SKIP
@@ -349,6 +384,20 @@ expire from GHA at 90 days, so an unharvested line is an unanswerable question l
 whole field; the "none" sentinel (no rows rendered) coerces to None, which reads correctly
 alongside `rows=0`. A pool index of -1 means the row could not be traced back to a pool entry.
 `qid_kind` is `question_id` (`prediction_market.py` emits `question.id_of_question`).
+
+### KALSHI_CATALOGUE
+
+One line per whole-catalogue scan (`research/market_retrieval/venues/kalshi.py:kalshi_prefetch_events`), so
+several per run when an incomplete scan is followed by another question. It matches the log line
+`Kalshi catalogue:`, whose first four fields predate the marker; the rest were added on 2026-12-22 and are
+optional in the regex, so older logs still harvest.
+
+`refusals` counts the 429s and `waited_s` the seconds spent waiting them out. `others_tokens_per_s` estimates
+what other callers behind the same address spent, out of the `refill_per_s` that Kalshi's headers report. It
+covers only the time between the scan's first and last readable 429 and is `n/a` when they are under a second
+apart. Read it on scans with `complete=False` and a hundred or more refusals, where it is good to a few tokens;
+on a completed scan with a handful of refusals one short burst can make it read far too high. The number to
+compare it with is in docs/constants.md "KALSHI_PAGE_SLEEP_S". No question ref, so `qid_kind` is `None`.
 
 ### MARKET_CHILD_RENDER
 
@@ -419,6 +468,30 @@ this line is the only place the cause is named.
 in `_NONE_SENTINELS`, so it stays a readable string rather than coercing into an absent field.
 `qid_kind` is `question_id` (`numeric/pipeline.py` emits `question.id_of_question`).
 
+### NUMERIC_STATED_TAIL
+
+Per-member, per-open-bound record emitted from `forecaster_runners.py` after building the member
+CDF. `question` is `question.id_of_question`, `model` identifies the forecaster, and `bound` is
+`lower` or `upper`. `stated` is the model's probability as a compact number, `none` when absent,
+or `invalid-token` when its value cannot be parsed; the archive coerces numbers normally and
+`none` to `null`. `status` is one of `used`, `missing`, `invalid`, `clamped`, or `build_failed_ignored`: the member used
+the valid declaration, inferred a missing tail, rejected an invalid declaration and inferred the
+tail, limited the declared tail to satisfy the CDF constraints, or (last) the CDF build with the stated
+tails failed and the member was rebuilt without them rather than dropped, respectively.
+
+`dropped_percentiles` counts the percentile anchors removed because they contradict that side's
+valid stated tail. `resulting_mass` is the mass outside that bound in the constructed member CDF:
+the first CDF value for `lower`, or one minus the last CDF value for `upper`. This records the
+member distribution before aggregation and Mantic's aggregate tail floor; those published masses
+remain on `NUMERIC_AGGREGATE`. One line is emitted per open side, so a member with two open bounds
+has two records; closed sides have none. `qid_kind` is `question_id`.
+
+The exact field order is:
+
+```text
+NUMERIC_STATED_TAIL: question=<id> model=<model> bound=<lower|upper> stated=<number|none|invalid-token> status=<used|missing|invalid|clamped|build_failed_ignored> dropped_percentiles=<count> resulting_mass=<mass>
+```
+
 ### NUMERIC_AGGREGATE_GRID_MISMATCH
 
 Per-model grid-length disagreement inside ensemble aggregation (`numeric/utils.py:aggregate_numeric`).
@@ -449,7 +522,7 @@ scattered spike.
 
 `model` is the forecaster whose declaration was clipped, or an `ensemble_*` label
 (`ensemble_median` / `ensemble_mean` / `ensemble_discrete_snap`) for the aggregation stages; the
-ablation/pooling callers pass none and read "unknown". `qid_kind` is `question_id`
+pooling callers pass none and read "unknown". `qid_kind` is `question_id`
 (`numeric/pchip_cdf.py` is handed `question.id_of_question`).
 
 ### NUMERIC_PCHIP_FALLBACK
@@ -471,8 +544,8 @@ before 2026-08-25 it returned `0.0`, which `route_after_forecasts` reads as "the
 the comment marker then claimed `spread_below_threshold`, a measurement failure read as an
 affirmative agreement signal.
 
-Latent in prod while the three per-type stacking gates are off, but it fires in backtests and
-ablation, where it marks a question whose routing decision was made on no measurement at all.
+Latent in prod while the three per-type stacking gates are off, but aggregation tests cover
+questions whose routing decision was made on no measurement at all.
 `qtype` is a field rather than a literal so a future binary/MC variant of the same shape harvests
 with no spec change. `qid_kind` is `question_id` (`spread_metrics.py` emits `question.id_of_question`).
 
@@ -565,6 +638,18 @@ No question ref: the fetch runs in a per-identifier `to_thread` worker with no q
 the same limitation its `FINANCIAL_STALE_LATEST` / `FINANCIAL_NOISE_FLAG` siblings carry, so one
 question can fire several lines and `qid_kind` stays None.
 
+### YAHOO_CACHE
+
+Emitted when Yahoo Finance's SQLite timezone cache reports a lock during initialization or a
+history fetch, and the bounded retry sequence ends. `ticker` identifies the symbol, `status` is
+`recovered` when a later attempt succeeds and `exhausted` when it does not, and `error` names the
+cache lock as `sqlite_cache_locked`. This gives a structured record of whether the retry recovered
+the Yahoo read; a later unrelated error also ends the retry as exhausted.
+
+### ASKNEWS_OUT_OF_CREDITS
+
+INFO once per process when the AskNews SDK reports its wallet-depleted code. The `provider` field identifies AskNews.
+
 ### ASKNEWS_NO_ARTICLES
 
 Per-question WARN (`research/providers.py:_asknews_provider`): both AskNews phases came back
@@ -602,6 +687,7 @@ Tier-2 dataset hops ride this marker too and are told apart by `url`: every data
 pages from hop artifacts on it.
 
 `reason` (optional, 2026-09-02) disambiguates a status that has more than one rule behind it:
+`image_reader_failed` identifies an image reader call that could not produce a description.
 `no_resolving_content` is `embed_shell` when the page named a routeless data embed, `thin_page`
 when the extraction was simply under the chrome floor (the population the floor gained when it
 stopped being gated on a named provider), and `no_matching_passage` when a cited document read in
@@ -639,15 +725,17 @@ digest's counters (`research/page_digest.py`; docs/research.md "Page digest"): h
 after whitespace and quote-glyph normalisation, and whether the passages served after the page's
 opening came from the BM25 fallback instead (`True` / `False`, harvested as a bool). The difference of
 the two counts is the model's fabrication count for that page. Both counts are `0` with
-`fallback_used=True` on every fallback that has no answer to count: no call was made (the remaining
-wall was below the floor, or the page was empty), a call was made and failed before answering (the
-timeout, a provider error, an off-schema or empty completion), or the model answered with an empty
-list. The three fields therefore cannot separate a skipped call from a failed one; the run log's
-`PAGE_DIGEST` lines, one per fallback naming its reason, carry that distinction. Keyed and
-tail-positioned after `server` in that fixed order, appended by the callers only on a fetch that ran
-the digest, so a page under the digest threshold and every archived line still parse with the three
-harvested as None. The spec was added ahead of its emitter: the fetch-ladder unification's callers
-append the three values off the `PageDigest` the digest returns.
+`fallback_used=True` when no call was made because the remaining wall was below the floor, or when a
+call failed before answering (timeout, provider error, off-schema or empty completion). An empty
+page and a valid empty answer have `fallback_used=False`; a valid empty answer's empty passage list
+is a no-match, not a reason to publish BM25 candidates. `digest_outcome` records `answered`, `valid_empty`,
+`ungrounded`, `malformed`, `api_error`, `timeout`, `empty_completion`, `insufficient_budget`, or
+`empty_page`. `digest_scope` is `full_page` when the model input covered the page and
+`prefiltered_windows` when BM25 selected windows from a longer page. The outcome and scope distinguish
+a supported no-answer from a read that failed or covered only part of the page. These five fields are
+keyed and tail-positioned after `server` in that fixed order, appended only when a fetch ran the
+digest, so a page under the digest threshold and every archived line still parse with them as None.
+The run log's `PAGE_DIGEST` lines, one per fallback, retain the specific fallback reason.
 
 `caller` (optional, 2026-09-10) names which of the two callers of the shared fetch ladder emitted
 the line: `resolution_source` for the resolution-source fetcher, `gap_fill_v2` for the gap-fill v2
@@ -729,8 +817,8 @@ retrievals, so its text was discarded as `ungrounded` rather than rendered under
 primary-grading-evidence caption (`research/resolution_source.py:_url_context_rung`). Gemini
 answers fluently out of parametric memory when every retrieval failed, and this section tells the
 forecasters what the resolution source says, so the suppression is the same floor
-`GEMINI_UNGROUNDED_SUPPRESSED` and `AGENTIC_DOCUMENT_UNGROUNDED_SUPPRESSED` apply, and the three
-rates read as one family. The read WAS billed, so each record is money spent on nothing served,
+`AGENTIC_DOCUMENT_UNGROUNDED_SUPPRESSED` applies. `GEMINI_UNGROUNDED_SUPPRESSED` has been looser since
+2026-12-21, so don't compare its rate with these two. The read WAS billed, so each record is money spent on nothing served,
 the figure that says whether the rung's trigger population earns its cost. Registered with its two
 siblings on 2026-09-04, for the same reason.
 
@@ -796,6 +884,13 @@ ref (it aggregates a whole run), so `qid_kind` stays None. `detail` is a compact
 model-to-cause-to-count JSON blob captured verbatim (it is in `_RAW_FIELDS`) so the `/`-laden
 OpenRouter slugs and nested counts survive; `systematic` is a comma-joined model list (or the
 "none" sentinel, coercing to None).
+`continuation_fallback` records a member whose continuation and subsequent single-call fallback both failed.
+
+`CONTINUATION_PYTHON` records `continuation_python_calls` when a continuation executes Python;
+the record has no question identifier and can be joined through its run log.
+
+`CONTINUATION_RESEARCH` records `tool_calls`, the search, fetch, document, image and data calls that Opus made during its
+forecast turn. It is absent when there were none. `question` is the post reference that `RESEARCH_SESSION` uses.
 
 ### SYSTEMATIC_FORECASTER_FAILURE
 
@@ -863,6 +958,10 @@ cut can then split the two regimes without a join. `raw` and `clamped` are `%.4f
 ### MEMBER_FORECAST
 
 Per-value record of every forecast that leaves a runner (`member_forecast.py:format_member_forecast_marker`):
+`forecast_method` is `continuation`, `single_call`, or `fallback` on member forecasts; older records omit it.
+Continuation member records also carry `cache_read_tokens` and `cache_write_tokens` from that
+continuation response. Both fields are optional and absent from historical records and non-continuation
+forecasts.
 `raw` is what the extraction ladder read off the rationale, `published` what the runner returned
 after its clamp (binary), clamp-and-renormalise (MC), or sanitise (numeric). `role` is `member`
 for an ensemble forecaster and `stacker` for the meta-forecaster, whose numeric line is emitted by
@@ -934,10 +1033,9 @@ One deliberate delta from the old spec: a key absent from an era's line is now a
 record rather than explicitly None; read `record.get(key)` and treat both as "this era didn't
 emit it", never as a measured zero.
 
-`gap_fill_v1_errors` counts analyzer, schema and resolver failures reported by the v1 gap-fill
-pass. A valid empty analysis and gaps dropped by legitimate triage grades leave it at zero; the
-counter is separate from `gap_fill_v2_errors` so a v1 failure remains attributable. Both are
-alertable and the forecast still publishes before the CLI exits non-zero.
+The historical `gap_fill_v1_errors` counted analyzer, schema and resolver failures reported by the v1 gap-fill
+pass. It is no longer emitted. A valid empty analysis and gaps dropped by legitimate triage grades left it at zero;
+the separate `gap_fill_v2_errors` counter remains alertable.
 
 `tests/test_degradation_counters.py` pins the shape of this line, and three of its pins are worth
 knowing before you edit either side. It drives fifteen of the alertable terms with a distinct power
@@ -1107,7 +1205,7 @@ attribution lives.
 
 ### GAP_FILL_SKIPPED_FOR_BUDGET
 
-Per-question gap-fill skip (`research/gap_fill_stages.py`): both passes dropped up front, either
+Per-question gap-fill skip (`research/gap_fill_stages.py`): agentic research dropped up front, either
 on the fast path or because the research phase had no budget left. `research_phase_remaining` is
 "n/a" (fast path, never computed) or "NNNs". `qid_kind` is `question_id` (the orchestrator logs
 `question.id_of_question`).
@@ -1118,7 +1216,7 @@ Per-question mid-phase gap-fill cut (`research/gap_fill_stages.py`): the pass st
 cancelled at the research-phase deadline, the one budget event recoverable from nothing else once
 GHA logs expire (the up-front skip above and the fast path both have their own records).
 `gap_fill_pass` is `V1` or `V2` (the spec matches both `GAP_FILL_V1_CUT_FOR_BUDGET` and
-`GAP_FILL_V2_CUT_FOR_BUDGET`). `qid_kind` is `question_id` (the orchestrator logs
+`GAP_FILL_V2_CUT_FOR_BUDGET`); V1 is historical. `qid_kind` is `question_id` (the orchestrator logs
 `question.id_of_question`).
 
 ### PAID_PERSONAL_KEY_FALLBACK
@@ -1211,16 +1309,20 @@ dropped post can be named without a join. What to do when it fires is in `docs/o
 ### GEMINI_UNGROUNDED_SUPPRESSED
 
 Gemini grounded-search suppression (`research/gemini_search.py:_format_grounded_response`):
-the response contained no cited link that resolved to a real search target or to a URL successfully
-read by `url_context`, so the section is dropped as ungrounded parametric output. The orchestrator
+the response had no verified link and showed no research at all (no recorded query or grounding chunk,
+no search link in the text, no successful `url_context` read), so the section is dropped as recall.
+Before 2026-12-21 it fired on every response without a verified link, so counts across that date are
+not comparable, and `queries` is always 0 since. The orchestrator
 then records `status="empty"`, which is NOT alertable and bumps no counter, so this WARN is the
 only signal. `qid_kind` is `question_id` (`gemini_search.py` passes `question.id_of_question`).
 
 ### GEMINI_SELF_CITATION
 
 One INFO line for every grounded-search response that reaches formatting
-(`research/gemini_search.py:_format_grounded_response`), emitted before the floor decision. The
-marker records `links` (all extracted markdown-link occurrences), `unique` (distinct cited URLs),
+(`research/gemini_search.py:_format_grounded_response`), emitted before the suppression decision.
+`resolved=0` with no `GEMINI_UNGROUNDED_SUPPRESSED` line for the question means that the answer was kept behind
+the "could not confirm any link" note. The marker records `links` (all cited-link occurrences,
+including unlabelled search links since 2026-12-21), `unique` (distinct cited URLs),
 `resolved` (distinct cited URLs verified against a resolved search redirect or a successful
 `url_context` read), `unverified` (distinct cited URLs that did not verify), and `sources` (the
 number of distinct verified target URLs assigned source numbers). `qid_kind` is `question_id`.
@@ -1243,26 +1345,15 @@ marker; retaining its spec keeps historical logs parseable. `qid_kind` is `quest
 
 ### GEMINI_UNSUPPORTED_ATTRIBUTION
 
-The embellishment channel, per response (`research/gemini_search.py:_check_attributions`):
-outlet-named source-tier tags (`[A: NASA]`, `[B: Reuters]`) that the same response's own
-verified-domain list does not name, rewritten to `[unverified attribution]` at format time. 70%
-(478 of 681) of the outlet-named tier attributions in the 323 archived Gemini sections are that
-shape under the shipped keep-biased matcher (86% under the audit's looser rule; receipts in
-`scratch/next_season_bundle_2026-09/item4_attribution_check/VALIDATION.md`), and the cited-link
-floor cannot see any of them (it fires before attribution only when no cited link verifies), so before this the rate
-was a hand audit. `labels` is load-bearing context, not decoration: the same `unsupported` count
-reads completely differently against it (q38195 named 21 outlets over one verified domain), and
-`groups` is the render footprint, below `unsupported` because several unsupported names in one
-bracket collapse to a single marker. Emitted only when `unsupported` > 0; a checked response with
-none logs nothing and carries its zero in the research archive's provider details instead. Not
-alertable: an absent outlet is the model's habit, not a bot defect. `qid_kind` is `question_id`.
+Historical production telemetry retained as a parse-only spec. From 2026-09-01 to 2026-12-21,
+`research/gemini_search.py` rewrote source-tier tags (`[A: NASA]`) whose outlet matched no verified domain in the
+same response, and logged this line when it rewrote at least one. The check was removed because most misses were
+real sources; see `docs/research.md` "Self-cited search links".
 
-`generic` (appended 2026-09-24, optional in the spec so earlier lines still parse) counts tier tags
-that name no outlet at all (`[A: official]`, `[A: peer-reviewed journal]`), which are rewritten to
-the same marker since that date; `groups` includes the groups rewritten only for such a tag. The
-emission gate is unchanged, so a response whose only rewrites are generic logs no line, and its
-count lives in the provider details as `generic_tier_tags` beside `tier_tags` and
-`unsupported_attributions`.
+`tagged` counts outlet-named tags, `unsupported` the unmatched ones, `groups` the rewritten brackets, and `labels` the
+verified domains they were compared against. `generic` (appended 2026-09-24, optional in the spec) counts tags that
+named no outlet, such as `[A: official]`. The matching provider-detail counts were `tier_tags`,
+`unsupported_attributions` and `generic_tier_tags`. `qid_kind` is `question_id`.
 
 ### GEMINI_USAGE
 
@@ -1305,11 +1396,12 @@ field that WAS emitted. `qid_kind` is `question_id`.
 ### AGENTIC_DOCUMENT_UNGROUNDED_SUPPRESSED
 
 The `read_document` twin of `GEMINI_UNGROUNDED_SUPPRESSED` (`research/agentic/tools.py:read_document`):
-Gemini's `url_context` tool retrieved nothing, so the answer would be unsourced recall and the
-"fetched" verification tier is withheld. Worth measuring separately because a "fetched" document
-discrepancy is the only kind that enters the artifact's SUPERSEDE block, i.e. the one that tells
-every forecaster to override the briefing. Carries no question id (`read_document` is a per-URL
-tool with no question in scope), so the URL was for a long time its only field.
+Gemini's `url_context` tool retrieved nothing, so the answer would be unsourced recall and no
+fetched-source evidence is recorded. This marker remains useful for separating a failed remote
+read from a source-text passage that the driver actually cited. A cited fetched passage still
+supports only a driver-reported comparison; it does not instruct forecasters to override the
+briefing. Carries no question id (`read_document` is a per-URL tool with no question in scope), so
+the URL was for a long time its only field.
 
 `statuses` (optional) is the comma-joined list of `url_context` retrieval statuses the SDK
 reported for that call, or the `none` sentinel when it reported none at all (which harvests as
@@ -1319,6 +1411,8 @@ never retrieved anything to report on. Optional and at the tail so every line th
 holds parses byte-identically.
 
 ### GAP_FILL_ANALYZER_FAILED
+
+Historical: gap-fill v1 was removed and no longer emits this marker.
 
 Gap-fill v1's analyzer (`research/targeted.py:run_gap_fill_pass`) died, which gates the whole
 pass: the addendum is silently `""` and the run looks identical to a question that legitimately
@@ -1331,6 +1425,8 @@ LLM provider reported (`llm_retry.llm_error_fields`), or `None` outside the LLM 
 the group is optional so older lines still parse, with `status` read as `None`.
 
 ### GAP_FILL_V1_SEARCH_FAILED
+
+Historical: gap-fill v1 was removed and no longer emits this marker.
 
 Per-gap WARN (`research/targeted.py:run_gap_fill_pass`, added 2026-10-01) when one of gap-fill
 v1's searches raised. It replaced the unparsed `GapFill: gap #N search failed (Type): msg` line.
@@ -1367,30 +1463,12 @@ call site's own failure marker records it. No question ref, so `qid_kind` is Non
 
 ### GAP_FILL_V1_TRIAGE
 
-Per-question gap-fill v1 triage (`research/targeted.py:run_gap_fill_pass`, added 2026-09-09), emitted
-once for every question whose analyzer answered, so `listed=0` is "the analyzer answered and produced
-no parsable gaps" (an unparseable reply lands there too, traced only by the `GapFill: could not parse
-analyzer JSON` warning in the run log) and a dead analyzer is `GAP_FILL_ANALYZER_FAILED` alone.
-`listed` is the analyzer's slot count (a malformed item keeps its slot), `kept` the number the
-resolver searched, and the five `dropped_*` counts partition the rest, one reason per gap in the
-order the triage applies them: `dropped_not_answerable` (the analyzer graded `answerable_now` false:
-the gap can only be answered by an observation not yet made or a result not yet published),
-`dropped_in_first_pass` (`already_in_first_pass` true: the first pass already states the value with
-its date), `dropped_same_need` (`same_need_as` named an earlier gap whose need a kept gap is
-searching or the first pass answers), `dropped_schema` (one of the two required booleans was omitted
-or mistyped, or a typed `same_need_as` named no earlier position, or the slot was malformed, and the
-gap is dropped rather than read as passing; a missing `same_need_as` key reads as null and does not
-drop the gap) and `dropped_over_cap` (a survivor past `GAP_FILL_MAX_GAPS`, which applies after the
-filter). `listed = kept + sum(dropped_*)` on every line. The line is INFO, except when every listed
-slot dropped as `dropped_schema`, which is WARNING: the analyzer has stopped emitting the grades and
-v1 has gone dark while it still bills, the same outcome `GAP_FILL_ANALYZER_FAILED` warns about; the
-level is not part of the marker contract, so the harvester reads both. Receipt: about a third of
-v1's resolver calls bought nothing on the archive
-(`scratch/cost_pass_2026-09-09/v1_gap_redundancy/REDUNDANCY.md`), and this marker is how that share
-is measured once the filter is live; the dropped gaps themselves, with position and reason, ride the
-raw research record (`provider="gap_fill"`, key `dropped`). The rules and the receipts:
-`docs/research.md` "v1 triage". `qid_kind` is `question_id` (`targeted.py` passes
-`question.id_of_question`).
+Historical: gap-fill v1 was removed and no longer emits this marker.
+
+The retired `research/targeted.py:run_gap_fill_pass` emitted this per-question marker. Its fields recorded the
+analyzer's listed slots, the resolver's kept slots, and the reasons gaps were dropped before spend. Archived
+records remain parseable; the v1 implementation and its documentation section have been removed. `qid_kind` was
+`question_id` (`targeted.py` used `question.id_of_question`).
 
 ### CREDIT_BALANCE
 
@@ -1533,6 +1611,9 @@ harvest, which the seam pin in `tests/test_credit_telemetry.py` catches. The lin
 
 ### STACKER_OUTCOME
 
+`fallback_base_mean` records conditional stacking falling back to mean pooling; historical values remain readable.
+
+
 `metaculus_bot/comment/markers.py`. See "HTML-comment markers" above.
 
 ### STACKER_SKIP_REASON
@@ -1555,6 +1636,15 @@ this lives in the published comment, not stdout; its durable consumer is
 `performance_analysis.parsing`, and the spec is here so the run-log parser stays complete if a
 comment body is ever logged. `used` / `configured` are the contributed / configured forecaster
 counts. See "HTML-comment markers" above.
+
+### EXPLANATION_DETAIL
+
+`EXPLANATION_DETAIL=unknown` is emitted only when the bounded comment fallback cannot retain all
+rationale detail. Missing model attribution and reasoning must remain unknown; the report's
+prediction and the full research evidence stay on their existing paths. The performance-analysis
+collector stores `explanation_detail_status=unknown` for this marker and leaves unmarked historical
+comments unclassified. The registry spec (`explanation_detail`, field `value`) keeps the run-log
+parser complete if a comment body is ever logged.
 
 ### PERCENTILE_ROUNDTRIP
 
@@ -1591,3 +1681,29 @@ fields.
 Members without original percentile anchors, such as PMF members, emit no marker. Member
 telemetry precedes the unit guard, as `MEMBER_FORECAST` does; join survivors when restricting an
 audit to members used in the aggregate.
+
+### ANTHROPIC_FORECAST_ROUTE
+
+Mantic Anthropic forecaster calls record the model, `route` (`direct` or `fallback`),
+and `reason` (`success`, `credit`, `auth`, `rate_limit`, `server`, or `other`). The fallback
+uses the personal OpenRouter key and shares the forecaster deadline.
+
+### ANTHROPIC_RESEARCH_ROUTE
+
+WARNING when a research conversation on the direct Anthropic route switches to the same model on
+the personal OpenRouter key. The switch happens only before the first assistant turn and lasts for
+the rest of the conversation, continuation forecast included, so there is at most one line per
+conversation. `route` is always `fallback`: a direct success logs nothing. `reason` is `credit`,
+`auth`, `rate_limit` or `server`. `question` is the post reference that `RESEARCH_SESSION` uses.
+The line is not alertable, and `RESEARCH_SESSION` does not show the switch.
+
+### RESEARCH_LOOP_FALLBACK
+
+Per-question WARNING when the primary research loop errors, refuses, or makes zero tool calls.
+`reason` is `error`, `refusal`, or `zero_tool_calls`; `outcome` is `ran` or `skipped_budget`.
+The gap-fill error counter makes this alertable. The question reference is a question ID or URL.
+
+### MANTIC_SOLO_FALLBACK
+
+Per-question WARNING when Mantic's sole forecast member fails and the substitute is invoked.
+`question` is the question ID. The dropped member counter makes this alertable.

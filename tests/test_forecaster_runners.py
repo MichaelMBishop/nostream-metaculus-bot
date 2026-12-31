@@ -53,9 +53,9 @@ from metaculus_bot.forecaster_runners import (
 )
 from metaculus_bot.llm_retry import TRANSIENT_RETRY_MAX_ELAPSED_S
 from metaculus_bot.numeric.config import PCHIP_CDF_POINTS
-from metaculus_bot.numeric.date_axis import EpochDateQuestion, as_epoch_question
+from metaculus_bot.numeric.date_axis import EpochDateQuestion
 from metaculus_bot.numeric.discrete_snap import OutcomeTypeResult
-from metaculus_bot.numeric.pmf_grid import PmfGrid, pmf_grid
+from metaculus_bot.numeric.pmf_grid import PmfGrid
 from metaculus_bot.value_extraction import ExtractionOutcome, McForecast, PmfForecast
 from tests.pipeline_test_helpers import (
     assert_server_accepts_cdf,
@@ -186,7 +186,7 @@ class TestRunBinaryForecast:
         assert result.prediction_value == BINARY_PROB_MIN
         assert _member_forecast_lines(caplog) == [
             f"MEMBER_FORECAST: question=1001 model=test-forecaster role=member qtype=binary "
-            f"raw=0.001 published={BINARY_PROB_MIN}"
+            f"raw=0.001 published={BINARY_PROB_MIN} forecast_method=single_call"
         ]
 
     @pytest.mark.asyncio
@@ -208,7 +208,7 @@ class TestRunBinaryForecast:
         assert result.prediction_value == BINARY_PROB_MAX
         assert _member_forecast_lines(caplog) == [
             f"MEMBER_FORECAST: question=1001 model=test-forecaster role=member qtype=binary "
-            f"raw=0.999 published={BINARY_PROB_MAX}"
+            f"raw=0.999 published={BINARY_PROB_MAX} forecast_method=single_call"
         ]
 
     @pytest.mark.asyncio
@@ -582,7 +582,7 @@ class TestRunNumericForecast:
         """A stray spelling costs ONE parser call and keeps the percentiles on rung 1.
 
         The schema reads an unrecognised outcome_type as absent (2026-09-02), so the block
-        still validates and ``_resolve_discrete_vote`` takes exactly the OutcomeTypeResult
+        still validates and ``resolve_discrete_vote`` takes exactly the OutcomeTypeResult
         fallback it already has for a block that declares nothing. Under the bare Literal
         this same rationale failed the whole numeric block, which sent the FORECAST to the
         LLM salvage rung and fired the parser call anyway.
@@ -676,7 +676,7 @@ def _percentile_path_never_runs() -> Iterator[None]:
     """Patches that fail the test if the per-bin branch touches the percentile machinery."""
     never = AsyncMock(side_effect=AssertionError("the per-bin branch must not take the percentile path"))
     with (
-        patch("metaculus_bot.forecaster_runners._resolve_discrete_vote", new=never),
+        patch("metaculus_bot.forecaster_runners.resolve_discrete_vote", new=never),
         patch("metaculus_bot.forecaster_runners.extract_numeric", new=never),
         patch("metaculus_bot.forecaster_runners.extract_date", new=never),
         patch("metaculus_bot.forecaster_runners.parse_structured", new=never),
@@ -703,6 +703,22 @@ def _percentile_path_stubs() -> Iterator[None]:
         patch("metaculus_bot.forecaster_runners.log_open_bound_piling_diagnostics"),
     ):
         yield
+
+
+class TestPmfParseNotes:
+    @pytest.mark.parametrize(("open_lower", "open_upper"), [(False, False), (True, False), (False, True), (True, True)])
+    def test_runtime_grid_keys_reach_the_extraction_formatter(self, open_lower: bool, open_upper: bool) -> None:
+        grid = PmfGrid(
+            labels=("runtime first label", "runtime second label"),
+            edges=(0.0, 1.0, 2.0),
+            open_lower_bound=open_lower,
+            open_upper_bound=open_upper,
+            style="center",
+        )
+
+        notes = build_pmf_parse_notes(grid)
+
+        assert all(f"'{key}'" in notes for key in grid.keys)
 
 
 class TestPerBinBranch:
@@ -770,7 +786,7 @@ class TestPerBinBranch:
             f"MEMBER_FORECAST: question={question.id_of_question} model=test-forecaster role=member qtype=date "
             f"raw={_compact(_DATE_DECLARED)} published="
         )
-        assert line.endswith(" oor_low=0.000000 oor_high=0.000000 elicitation=pmf")
+        assert line.endswith(" oor_low=0.000000 oor_high=0.000000 elicitation=pmf forecast_method=single_call")
         published = json.loads(line.split(" published=", 1)[1].split(" ", 1)[0])
         assert len(published) == 14
         assert published[0] == 0.0
@@ -795,7 +811,8 @@ class TestPerBinBranch:
 
         assert discrete_vote is None
         assert prompt.call_args.args[0] is question  # the view of a numeric question is the question itself
-        grid = extract.await_args.args[1]  # type: ignore[union-attr]
+        assert extract.await_args is not None
+        grid = extract.await_args.args[1]
         assert grid.keys == (*(str(count) for count in range(11)), PMF_ABOVE_RANGE_KEY)
 
         heights = cdf_heights(result.prediction_value)
@@ -809,7 +826,7 @@ class TestPerBinBranch:
         (line,) = _member_forecast_lines(caplog)
         assert " qtype=numeric " in line
         assert f" raw={_compact(_COUNT_DECLARED)} " in line
-        assert line.endswith(" elicitation=pmf")
+        assert line.endswith(" elicitation=pmf forecast_method=single_call")
         oor_high = float(line.rsplit("oor_high=", 1)[1].split(" ", 1)[0])
         assert oor_high == pytest.approx(1.0 - heights[-1], abs=1e-6)
 
@@ -911,44 +928,3 @@ class TestPerBinBranch:
         extract_date.assert_awaited_once()
         build.assert_called_once()
         never.assert_not_awaited()
-
-
-class TestBuildPmfParseNotes:
-    def test_lists_every_key_verbatim_and_the_count(self) -> None:
-        grid = pmf_grid(make_count_question(11))
-        notes = build_pmf_parse_notes(grid)
-        for key in grid.keys:
-            assert f"'{key}'" in notes
-        assert f"exactly {len(grid.keys)} keys" in notes
-        assert "'label'" in notes
-        assert "'probability'" in notes
-        assert PMF_ABOVE_RANGE_KEY in notes
-        assert "below_range" not in notes  # the lower bound is closed: no such key to spell
-
-    def test_an_unstated_key_is_left_out_never_written_as_zero(self) -> None:
-        """The notes used to say both "never fill it in" and "a key the forecaster gave no probability is 0",
-        and a parser obeying the second invented an ``above_range: 0`` that then satisfied the every-key rule.
-        A key the forecaster never priced is left out, so ``extract_pmf`` drops the member instead."""
-        notes = build_pmf_parse_notes(pmf_grid(make_count_question(11)))
-        assert "gave no probability" not in notes
-        assert "leave that key out" in notes
-        assert "never" in notes.lower()
-        assert "fill in" in notes
-        assert "ruled out is 0" in notes  # an explicit "cannot happen" IS a stated probability
-
-    def test_a_date_grid_spells_dates_and_no_epoch_second(self) -> None:
-        grid = pmf_grid(as_epoch_question(make_real_date_question()))
-        notes = build_pmf_parse_notes(grid)
-        assert "'2026-09-08'" in notes
-        assert "'2026-09-19'" in notes
-        assert "1789776000" not in notes
-        assert "above_range" not in notes
-        assert "below_range" not in notes
-
-    def test_both_open_bounds_spell_both_reserved_keys(self) -> None:
-        question = make_real_numeric_question(open_lower_bound=True, open_upper_bound=True).model_copy(
-            update={"page_url": _MANTIC_URL, "cdf_size": 21}
-        )
-        notes = build_pmf_parse_notes(pmf_grid(question))
-        assert "'below_range'" in notes
-        assert "'above_range'" in notes

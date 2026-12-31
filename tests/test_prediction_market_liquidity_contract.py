@@ -16,7 +16,7 @@ Covered here:
   absent from the current API spec entirely).
 - Kalshi contract counts are converted to USD before meeting the USD thresholds, with
   the two quantities using the multipliers their own units imply.
-- The rejected FUTURE.md "fall back to volume_24h" fix stays rejected: on the real
+- The rejected backlog decision-29 "Kalshi fall back to volume_24h one-liner" fix stays rejected: on the real
   long-horizon markets this bot forecasts, 24h volume is ~0, so that fallback labels a
   deep market "thin".
 - `liquidity_dollars` is deprecated upstream and always "0.0000", so nothing may score
@@ -112,9 +112,8 @@ class TestKalshiLiquidityFieldNames:
         notional = float(raw["notional_value_dollars"])
         assert match.total_volume == pytest.approx(float(raw["volume_fp"]) * price)
         assert match.open_interest == pytest.approx(float(raw["open_interest_fp"]) * notional)
-        # volume_24h is reported as-is (it is a display column, not a threshold input),
-        # and it is the one field name that was always correct.
-        assert match.volume_24h == pytest.approx(float(raw["volume_24h_fp"]))
+        # The displayed 24-hour turnover uses the same USD conversion as lifetime volume.
+        assert match.volume_24h == pytest.approx(float(raw["volume_24h_fp"]) * price)
 
     def test_deep_market_is_labelled_deep_not_no_data(self, kalshi_live_events):
         """735k contracts at $0.83 is the single deepest market in the live catalogue.
@@ -123,7 +122,7 @@ class TestKalshiLiquidityFieldNames:
         assert _liquidity_label(match) == "deep"
 
     def test_rejected_volume_24h_fallback_would_mislabel_this_market(self, kalshi_live_events):
-        """Pins the REJECTION of the FUTURE.md one-line fix, not just the bug.
+        """Pins the REJECTION of the backlog decision-29 one-line fix, not just the bug.
 
         `POWER-28-DH-DS-DP` has 105,980 contracts of lifetime volume and 59,025 of open
         interest at $0.50, but `volume_24h_fp` is exactly 0.00 — the normal state for the

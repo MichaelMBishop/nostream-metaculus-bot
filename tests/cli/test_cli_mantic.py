@@ -14,7 +14,7 @@ from typing import ClassVar, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from forecasting_tools import MetaculusApi
+from forecasting_tools import MetaculusClient
 
 from metaculus_bot import mantic as mantic_module
 from metaculus_bot.api_preflight import ApiIdentityError
@@ -147,7 +147,7 @@ class TestOnlyPostsFilter:
 
     TOURNAMENT_SLUGS: ClassVar[dict[str, int | str]] = {
         "tournament": TOURNAMENT_ID,
-        "minibench": MetaculusApi.CURRENT_MINIBENCH_ID,
+        "minibench": MetaculusClient.CURRENT_MINIBENCH_ID,
         "quarterly_cup": METACULUS_CUP_ID,
         "metaculus_cup": METACULUS_CUP_ID,
         "mantic": MANTIC_TOURNAMENT_ID,
@@ -390,3 +390,11 @@ class TestManticClientWiring:
         ):
             cli_main()
         preflight.assert_not_called()
+
+
+def test_metaculus_mode_never_builds_direct_anthropic_forecasters(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The personal Anthropic key is Mantic-only; a Metaculus run keeps the OpenRouter roster."""
+    monkeypatch.setenv("PERSONAL_ANT_KEY", "test-key")
+    with _cli_main_test_mode(alertable_count=0), patch("metaculus_bot.cli.mantic_forecasters") as direct:
+        cli_main()
+    direct.assert_not_called()

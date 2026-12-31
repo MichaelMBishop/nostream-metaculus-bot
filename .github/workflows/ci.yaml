@@ -9,9 +9,8 @@ name: CI
 # Every job carries timeout-minutes. Without it the cap is GitHub's default 360, so a
 # hung `uv sync`, a stalled container pull or a wedged pytest leaves a required check
 # spinning for six hours — the same uncapped-network-step shape that burned four
-# 300-minute bot runs on 2026-08-19. Caps are >=5x the worst of 131 successful CI jobs
-# (whole job max 245s, pytest 225s, basedpyright 27s, uv sync 15s, osv pull 16s);
-# receipts in scratch/residual_2026-08-24/track_c_step_timings.json.
+# 300-minute bot runs on 2026-08-19. Caps sit well above observed job times; the
+# sampler-heavy tests run in test_slow.yaml, not here.
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -25,8 +24,10 @@ jobs:
       - run: uv sync --dev --frozen
       # Keep CI on the reviewed lockfile, without resolving dependencies.
       - run: uv run --frozen ruff check .
+      - run: uv run --frozen python scripts/check_exception_handlers.py
       - run: uv run --frozen ruff format --check .
-      - run: uv run --frozen basedpyright
+      - run: uv run --frozen basedpyright --warnings
+      - run: uv run --frozen ty check --error-on-warning
       # Dependency hygiene. This job is the only place the misplaced-dev-dependency class
       # can be caught: the job installs --dev, the bot workflows install --no-dev, so a
       # dev-only package imported by metaculus_bot/ is green in every test here and a
@@ -42,18 +43,13 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
-        with:
-          # test_performance_analysis_eras.py pins each config-era boundary to its merge
-          # commit's committer timestamp, and skips itself when the object is absent; the
-          # default shallow fetch would silently drop the whole gate. 23 MB of history.
-          fetch-depth: 0
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           python-version: "3.12"
       - run: uv sync --dev --frozen
       - name: Run tests
-        run: uv run --frozen pytest --cov=metaculus_bot
+        run: uv run --frozen pytest -n auto --cov=metaculus_bot
 
   # Secret scan. This repo is a public fork, so a committed credential is exposed the
   # moment it lands, and nothing in pre-commit or CI caught that before. Findings are
