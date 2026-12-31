@@ -26,8 +26,9 @@ FORK_DISPATCH_URL = (
     "https://api.github.com/repos/MichaelMBishop/nostream-metaculus-bot/actions/workflows/{workflow}/dispatches"
 )
 # Distinct title so plan_actions never matches a job created by upstream's script.
+# Paused 2026-12-31 between tournaments. To resume: enabled=True, then --apply (Spring opens 2027-01-25).
 FORK_TOURNAMENT_JOB = upstream.DispatchJob(
-    "nostream fork dispatch: tournament", "run_bot_on_tournament.yaml", (2, 32), enabled=True
+    "nostream fork dispatch: tournament", "run_bot_on_tournament.yaml", (2, 32), enabled=False
 )
 
 

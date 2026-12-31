@@ -48,12 +48,12 @@ from metaculus_bot.fetch_hardening import apply_fetch_hardening
 from metaculus_bot.forecaster import TemplateForecaster
 from metaculus_bot.llm_configs import (
     DISAGREEMENT_ANALYZER_LLM,
-    FORECASTER_LLMS,
     PARSER_LLM,
     RESEARCHER_LLM,
     STACKER_LLM,
     SUMMARIZER_LLM,
     mantic_forecasters,
+    metaculus_forecasters,
 )
 from metaculus_bot.mantic import (
     build_mantic_client,
@@ -411,7 +411,7 @@ def _run_cli() -> None:
 
     # dict[str, Any] because "forecasters" holds a list the parent's invariant annotation cannot express.
     llms: dict[str, Any] = {
-        "forecasters": mantic_forecasters() if run_mode == "mantic" else FORECASTER_LLMS,
+        "forecasters": mantic_forecasters() if run_mode == "mantic" else metaculus_forecasters(),
         "stacker": STACKER_LLM,
         "analyzer": DISAGREEMENT_ANALYZER_LLM,
         "summarizer": SUMMARIZER_LLM,

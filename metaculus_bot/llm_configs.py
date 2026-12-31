@@ -10,7 +10,7 @@ from typing import Any, Literal, TypedDict
 
 from forecasting_tools import GeneralLlm
 
-from metaculus_bot.constants import OPENROUTER_OUTPUT_TOKEN_LIMIT, PERSONAL_ANTHROPIC_KEY_ENV
+from metaculus_bot.constants import OPENROUTER_OUTPUT_TOKEN_LIMIT, PERSONAL_ANTHROPIC_KEY_ENV, env_flag_enabled
 from metaculus_bot.fallback_openrouter import DirectAnthropicFallbackLlm, build_llm_with_openrouter_fallback
 
 __all__ = [
@@ -102,6 +102,19 @@ OPUS_FORECASTER = _forecaster_slot("openrouter/anthropic/claude-opus-5.6", reaso
 ASTRA_FORECASTER = _forecaster_slot("openrouter/openai/gpt-6.3-astra", reasoning={"effort": "high"})
 FORECASTER_LLMS: list[GeneralLlm] = [SOL_FORECASTER, OPUS_FORECASTER, ASTRA_FORECASTER]
 MANTIC_FALLBACK_FORECASTER = SOL_FORECASTER
+
+# Fork-only: a cheaper roster for a small donated grant, all billed to the donated key (FORK.md "Cost settings").
+FORK_CHEAP_ROSTER_ENABLED_ENV: str = "FORK_CHEAP_ROSTER_ENABLED"
+FORK_CHEAP_FORECASTER_LLMS: list[GeneralLlm] = [
+    _forecaster_slot("openrouter/openai/gpt-6.1-sol", reasoning={"effort": "medium"}),
+    _forecaster_slot("openrouter/anthropic/claude-sonnet-5.6", reasoning={"effort": "medium"}),
+    _forecaster_slot("openrouter/openai/gpt-6.1-terra", reasoning={"effort": "medium"}),
+]
+
+
+def metaculus_forecasters() -> list[GeneralLlm]:
+    """Upstream's roster, or the fork's cheaper one when its flag is on."""
+    return FORK_CHEAP_FORECASTER_LLMS if env_flag_enabled(FORK_CHEAP_ROSTER_ENABLED_ENV) else FORECASTER_LLMS
 
 
 # OpenRouter model catalog and endpoint listings read keylessly on 2026-12-03; prices are USD per million tokens.

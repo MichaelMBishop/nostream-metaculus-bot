@@ -117,6 +117,11 @@ jobs:
           # Native search runs in parallel with AskNews; model defaults to
           # openai/gpt-6.1-sol (low effort, verbosity=low, 360s) per constants.py.
           NATIVE_SEARCH_ENABLED: 'true'
+          # FORK: cheaper forecasters and native search (FORK.md "Cost settings").
+          FORK_CHEAP_ROSTER_ENABLED: 'true'
+          NATIVE_SEARCH_MODEL: 'openai/gpt-6.1-terra'
+          # FORK: upstream's $100 floor equals our whole donated grant, so every run would go red.
+          OPENROUTER_CREDIT_FLOOR_USD: '15'
           FINANCIAL_DATA_ENABLED: 'true'
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
           # SEC EDGAR fair-access contact: the User-Agent the EDGAR client sends. Unset, the
