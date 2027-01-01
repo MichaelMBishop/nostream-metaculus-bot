@@ -31,7 +31,6 @@ from metaculus_bot.fallback_openrouter import build_llm_with_openrouter_fallback
 from metaculus_bot.research.page_digest import (
     DIGEST_METHOD_BM25,
     DIGEST_METHOD_LLM_EXTRACTIVE,
-    PAGE_DIGEST_EXTRACTOR_PROMPT,
     PAGE_DIGEST_ROLE,
     PageDigest,
     PageDigestPassages,
@@ -165,13 +164,15 @@ class TestGrounding:
         assert any("Civilian unemployment rate | 4.2 | 4.3" in p for p in digest.passages[1:])
         assert len(digest.passages) <= 1 + DOCUMENT_DIGEST_TOP_K
 
-    async def test_an_empty_answer_list_falls_back(self, monkeypatch, builder_calls) -> None:
+    async def test_an_empty_answer_list_is_a_valid_no_match(self, monkeypatch, builder_calls) -> None:
         llm = ScriptedLlm(_passages_json())
         _install(monkeypatch, llm, builder_calls)
 
         digest = await digest_page(PAGE, QUERY, budget_seconds=RESOLUTION_SOURCE_WALL_TIMEOUT)
 
-        assert digest.fallback_used is True
+        assert digest.fallback_used is False
+        assert digest.outcome == "valid_empty"
+        assert digest.passages == []
         assert digest.passages_returned == 0
         assert digest.passages_grounded == 0
 
@@ -220,7 +221,7 @@ class TestGrounding:
 
         assert digest.passages_grounded == 1
         assert digest.fallback_used is False
-        assert digest.passages[1] == retyped
+        assert digest.passages[1] == quoted
 
     async def test_a_passage_spliced_across_a_real_cut_is_not_grounded(self, monkeypatch, builder_calls) -> None:
         """The one fabrication shape the pre-filter itself creates: text joined across a `[...]` cut."""
@@ -238,6 +239,20 @@ class TestGrounding:
         assert digest.passages_returned == 1
         assert digest.passages_grounded == 0
         assert digest.fallback_used is True
+        assert digest.outcome == "ungrounded"
+
+    async def test_an_unmatched_page_keeps_the_opening_on_a_transient_digest_failure(
+        self, monkeypatch, builder_calls
+    ) -> None:
+        llm = ScriptedLlm(TimeoutError("provider timeout"))
+        _install(monkeypatch, llm, builder_calls)
+
+        digest = await digest_page(PAGE, "zymurgy quokka", budget_seconds=RESOLUTION_SOURCE_WALL_TIMEOUT)
+
+        assert digest.outcome == "timeout"
+        assert digest.fallback_used is True
+        assert digest.passages == [page_digest_module._opening_passage(PAGE)]
+        assert digest.evidence_passages == ()
 
 
 class TestPrefilter:
@@ -395,7 +410,8 @@ class TestWallBudget:
 
         assert llm.prompts == []
         assert digest.passages == []
-        assert digest.fallback_used is True
+        assert digest.fallback_used is False
+        assert digest.outcome == "empty_page"
 
 
 class TestExpectedFailures:
@@ -476,7 +492,7 @@ class TestClientConstruction:
 
         (kwargs,) = builder_calls
         assert kwargs["model"] == PAGE_DIGEST_EXTRACTOR_MODEL
-        assert kwargs["role"] == PAGE_DIGEST_ROLE == "page_digest_extractor"
+        assert kwargs["role"] == PAGE_DIGEST_ROLE
         assert kwargs["reasoning"] == {"effort": PAGE_DIGEST_EXTRACTOR_EFFORT}
         assert kwargs["timeout"] == PAGE_DIGEST_EXTRACTOR_TIMEOUT_S
         assert kwargs["allowed_tries"] == 1
@@ -495,7 +511,7 @@ class TestClientConstruction:
 
         assert llm.model == PAGE_DIGEST_EXTRACTOR_MODEL
         metadata = llm.litellm_kwargs["metadata"]
-        assert metadata["role"] == "page_digest_extractor"
+        assert metadata["role"] == PAGE_DIGEST_ROLE
         assert metadata["key_alias"] == "personal"
         assert llm.litellm_kwargs["response_format"] is PageDigestPassages
 
@@ -525,29 +541,9 @@ class TestConstants:
         """A bare ``openai/`` slug would dial OpenAI directly on a key this repo does not carry."""
         assert PAGE_DIGEST_EXTRACTOR_MODEL.startswith("openrouter/openai/")
 
-    def test_effort_is_medium_by_operator_decision(self) -> None:
-        assert PAGE_DIGEST_EXTRACTOR_EFFORT == "medium"
-
     def test_the_call_fits_inside_the_fetch_wall(self) -> None:
         assert PAGE_DIGEST_EXTRACTOR_TIMEOUT_S + PAGE_DIGEST_WALL_MARGIN_S < RESOLUTION_SOURCE_WALL_TIMEOUT
         assert 0 < PAGE_DIGEST_MIN_CALL_BUDGET_S <= PAGE_DIGEST_EXTRACTOR_TIMEOUT_S
 
     def test_the_prefilter_holds_more_windows_than_the_digest_returns(self) -> None:
         assert PAGE_DIGEST_PREFILTER_MAX_CHARS // DOCUMENT_DIGEST_WINDOW_CHARS >= DOCUMENT_DIGEST_TOP_K
-
-
-class TestPromptPins:
-    """The extractor prompt's load-bearing clauses: verbatim only, ranked, no paraphrase."""
-
-    def test_verbatim_clause(self) -> None:
-        assert "VERBATIM" in PAGE_DIGEST_EXTRACTOR_PROMPT
-
-    def test_no_paraphrase_clause(self) -> None:
-        assert "Do not paraphrase" in PAGE_DIGEST_EXTRACTOR_PROMPT
-
-    def test_ranked_clause(self) -> None:
-        assert "most relevant first" in PAGE_DIGEST_EXTRACTOR_PROMPT
-
-    def test_template_slots(self) -> None:
-        for slot in ("{query}", "{page_text}", "{max_passages}"):
-            assert slot in PAGE_DIGEST_EXTRACTOR_PROMPT

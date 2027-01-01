@@ -87,8 +87,6 @@ __all__ = [
     "binary_prompt",
     "date_prompt",
     "disagreement_crux_prompt",
-    "gap_fill_analyzer_prompt",
-    "gap_fill_search_prompt",
     "multiple_choice_prompt",
     "numeric_prompt",
     "pmf_prompt",
@@ -146,7 +144,7 @@ def _forecasting_window_str(question: MetaculusQuestion) -> str:
 
 
 def forecasting_window_at(question: MetaculusQuestion, today: datetime) -> str:
-    """``_forecasting_window_str`` with an explicit "today", for the ablation harness's mid-window replay."""
+    """Render the forecasting window using an explicit current date."""
     # Typed as optional but always populated on a real API question, so a missing one is broken data.
     assert question.open_time is not None, "question.open_time is required"
     assert question.scheduled_resolution_time is not None, "question.scheduled_resolution_time is required"
@@ -235,15 +233,14 @@ def _mc_options_line(options: Sequence[str] | None) -> str:
     return "Options (in resolution order): " + " | ".join(names)
 
 
-# One policy, two renderings: a column-0 line defeats the Perplexity dedent. Receipt: docs/prompts.md "OUTSIDE_VENUE_MARKET_ODDS_POLICY".
-OUTSIDE_VENUE_MARKET_ODDS_POLICY = (
-    "Market-implied or crowd odds from sources OTHER than Polymarket, Kalshi, Manifold, or PredictIt "
+# Receipt: docs/prompts.md "_OUTSIDE_VENUE_MARKET_ODDS_BULLET".
+_OUTSIDE_VENUE_MARKET_ODDS_BULLET = (
+    "- Market-implied or crowd odds from sources OTHER than Polymarket, Kalshi, Manifold, or PredictIt "
     "(e.g. Metaculus, Good Judgment Open, CME FedWatch, bookmakers) — always name the market and the date "
     "you observed the price. Do NOT report Polymarket/Kalshi/Manifold/PredictIt prices from search results: "
     "a dedicated live snapshot of those venues is provided separately, and search-indexed copies of their "
     "prices are usually days stale."
 )
-_OUTSIDE_VENUE_MARKET_ODDS_BULLET = f"- {OUTSIDE_VENUE_MARKET_ODDS_POLICY}"
 
 
 # Gemini only. Receipt: docs/prompts.md "_SEARCH_LINK_CITATION_CLAUSE".
@@ -458,10 +455,9 @@ _SOURCE_PROVENANCE_LADDER = """
                  resolution source), [B: ...] wire services and papers of record, [C: ...] aggregators, advocacy or
                  single-outlet reports (use their cited facts, not their framing), [D: ...] anonymous, social or
                  untraceable (suggestive only).
-               • `[unverified attribution]` marks a claim whose tag named no outlet, or one the research pipeline
-                 could not match against its own retrieval record, so the tag and its tier were removed. The claim itself may still
-                 be correct: treat it as untiered, unattributed evidence rather than as a named outlet's authority,
-                 and not as a low tier either.
+               • `[link not auto-checked]` means that a simple automatic check could not open the link. It often
+                 misses real sources, so the claim is probably still right: weigh it on its content, and don't read
+                 the label as a low tier.
                • Weigh motivation, not just authority: discount claims that serve the speaker's interest (hype,
                  marketing, sponsor optimism). Treat a statement AGAINST the speaker's interest — a company tempering
                  its own timeline, an on-record denial of a favorable rumor — as strong evidence.
@@ -492,6 +488,33 @@ _COUNT_IN_PERIOD_REFERENCE_CLASS = """
                  about the pipeline and updates that rate; it does not replace it."""
 
 
+_RESOLUTION_DECOMPOSITION_RULE = """            0b) Resolution decomposition (multi-part questions only)
+               • If the resolution criteria contain multiple independently-testable conditions (e.g. "X is available AND the provider is Y" or "an event occurs AND it is formally confirmed by the named source AND it falls within the question window"), write the criteria as a Boolean product: "Yes iff A × B × C × ... = 1", naming each factor.
+               • Write one worked Yes example (a concrete scenario where every factor = 1) and one worked No example (a concrete scenario where exactly one factor = 0, with that factor named). This is mechanical bait-and-switch protection: it forces the resolution criteria to be consumed as structured constraints rather than treated as a prose paraphrase.
+               • Do NOT assign probabilities to the clauses yet — that happens in step 5b, after the evidence review and red-team.
+               • For single-condition questions ("Will Z happen?"), write "single-condition, decomposition skipped" and move on."""
+
+
+_CONJUNCTIVE_PRICING_RULE = """            5b) Conjunctive criteria pricing (multi-part questions only — skip if you wrote "single-condition, decomposition skipped" in 0b)
+               • NOW price the clauses you listed in 0b, informed by the evidence review and red-team above. Write a small table: one row per resolution clause (e.g. formal instrument? in-window? threshold met? listed by named source?) with its own probability, then the product of the rows. On a multi-clause question this product is the number the "Anchor on your math" check in step 6 anchors to, because it is more specific than the step-2 base rate.
+               • Reconcile your final forecast against the product in one line. If you disagree with it, you have exactly three valid moves: revise the clause probabilities themselves and recompute; name a specific dependence between clauses (e.g. "A and B are positively correlated, so the independent product underestimates") and quantify its effect; or revise the clause decomposition from 0b and re-derive the product. Nothing else is a valid override — all hedging and adjustment must operate through the clauses, their dependence, or a corrected decomposition, not around them, so the criteria stay consumed as constraints rather than argued around. If none applies, stay at the product."""
+
+
+_ANCHOR_MATH_RULE = """               • Anchor on your math: if you computed a probability from data (base rate, frequency, z-score, rate extrapolation, probability union, clause product), your final answer should stay close to that number; a move of more than about 15 points needs a named, specific piece of new evidence. "I'll hedge to 30% because this is a novel situation" is NOT a valid adjustment — either your base rate was wrong (redo the calculation with different inputs) or the base rate stands with minor refinement."""
+
+
+# Binary, MC and numeric/discrete count questions. Receipt: docs/prompts.md "_COUNT_PROCESS_RULE".
+_COUNT_PROCESS_RULE = """
+               • When the answer is a count of events in a window (launches, cases, filings, incidents), set the
+                 count's spread from how the events arise. Scheduled or capacity-limited events (launch manifests,
+                 meeting calendars, regular releases) vary less than a Poisson model with the same mean, so Poisson
+                 tails are too wide; independent arrivals are close to Poisson; clustered or contagious events
+                 (outbreaks, copycat events, storm seasons) vary more, so use a wider, negative-binomial-style
+                 spread. If the research gives counts for past windows of the same length, base the distribution
+                 on them, adjusted for trend, rather than on a formula, and check both tails against their minimum
+                 and maximum."""
+
+
 # Binary + MC and the date axis; same pre-indent contract. Receipt: docs/prompts.md "_SOFT_CLOCK_RULE".
 _SOFT_CLOCK_RULE = """
                • A target date the responsible actor has not bound itself to — no statute, no contract, no
@@ -504,7 +527,7 @@ _SOFT_CLOCK_RULE = """
                  the time.)"""
 
 
-# Binary + MC, operator's final say pending; same pre-indent contract. Receipt: docs/prompts.md "_HISTORY_DISCHARGED_RULE".
+# Binary + MC, operator-approved 2026-11-05; same pre-indent contract. Receipt: docs/prompts.md "_HISTORY_DISCHARGED_RULE".
 _HISTORY_DISCHARGED_RULE = """
                • If your own analysis names a reason the historical cadence has been discharged (its driver was
                  met, the deadline passed, the rule changed), that cadence is a bound on your estimate, not its
@@ -545,9 +568,6 @@ _MARKET_READING_RULES = (
 
 # ``research/section_format.py`` imports it; the market clause gates on it. Receipt: docs/prompts.md "MARKET_SNAPSHOT_SECTION_HEADER".
 MARKET_SNAPSHOT_SECTION_HEADER = "## Prediction Market Snapshot"
-
-# The header gap-fill v1's section carries in the bundle; the orchestrator and the v1 ghost brief key on it.
-GAP_FILL_V1_SECTION_HEADER = "## Targeted Gap-Fill (second pass)"
 
 
 def _strong_evidence_market_clause(
@@ -698,9 +718,7 @@ def binary_prompt(question: BinaryQuestion, research: str) -> str:
         f"""
             You are a senior forecaster preparing a public report for expert peers.
             {_scoring_sentence(question)}
-            Use your own expertise and knowledge, not only the provided research — if you know a relevant fact from
-            your training that the research reports don't cover, you may rely on it. You are not required to ground
-            every claim in the research; just be clear when you're drawing on your own knowledge versus the research.
+            {_OWN_KNOWLEDGE_RULE}
             {
             _strong_evidence_market_clause(
                 research=research,
@@ -750,11 +768,7 @@ def binary_prompt(question: BinaryQuestion, research: str) -> str:
             0a) Resolution check
                • Does the research already contain evidence that the resolution condition has been met (or is now impossible to meet)? If so, assign a near-extreme probability (≥95% or ≤5%), briefly explain why, and skip to the final answer. Do not perform full reference-class analysis for questions whose answers are already deterministic from current evidence.
 
-            0b) Resolution decomposition (multi-part questions only)
-               • If the resolution criteria contain multiple independently-testable conditions (e.g. "X is available AND the provider is Y" or "an event occurs AND it is formally confirmed by the named source AND it falls within the question window"), write the criteria as a Boolean product: "Yes iff A × B × C × ... = 1", naming each factor.
-               • Write one worked Yes example (a concrete scenario where every factor = 1) and one worked No example (a concrete scenario where exactly one factor = 0, with that factor named). This is mechanical bait-and-switch protection: it forces the resolution criteria to be consumed as structured constraints rather than treated as a prose paraphrase.
-               • Do NOT assign probabilities to the clauses yet — that happens in step 5b, after the evidence review and red-team.
-               • For single-condition questions ("Will Z happen?"), write "single-condition, decomposition skipped" and move on.
+{_RESOLUTION_DECOMPOSITION_RULE}
 
             0c) {_RESOLUTION_METRIC_ECHO_HEADER}
 {_resolution_metric_echo_bullets("binary")}
@@ -771,6 +785,7 @@ def binary_prompt(question: BinaryQuestion, research: str) -> str:
                • Attempt an explicit calculation if the data supports it: historical frequency, rate extrapolation, z-score, or probability union (for "at least one of N" questions, compute 1 - product of (1-p_i) — union only over paths that cannot be the same event, since an overlapping term double-counts it). A rough quantitative estimate from data is more reliable than an intuitive guess.
                • {_BINARY_CONDITIONAL_HAZARD_BULLET}
 {_COUNT_IN_PERIOD_REFERENCE_CLASS}
+{_COUNT_PROCESS_RULE}
 {_SOFT_CLOCK_RULE}
 {_HISTORY_DISCHARGED_RULE}
 
@@ -793,16 +808,14 @@ def binary_prompt(question: BinaryQuestion, research: str) -> str:
                • Strongest Bull Case (Yes): most compelling, evidence-based argument for Yes.
                • Red-team both: attack assumptions, data gaps, and causal claims.
 
-            5b) Conjunctive criteria pricing (multi-part questions only — skip if you wrote "single-condition, decomposition skipped" in 0b)
-               • NOW price the clauses you listed in 0b, informed by the evidence review and red-team above. Write a small table: one row per resolution clause (e.g. formal instrument? in-window? threshold met? listed by named source?) with its own probability, then the product of the rows. On a multi-clause question this product is the number the "Anchor on your math" check in step 6 anchors to, because it is more specific than the step-2 base rate.
-               • Reconcile your final forecast against the product in one line. If you disagree with it, you have exactly three valid moves: revise the clause probabilities themselves and recompute; name a specific dependence between clauses (e.g. "A and B are positively correlated, so the independent product underestimates") and quantify its effect; or revise the clause decomposition from 0b and re-derive the product. Nothing else is a valid override — all hedging and adjustment must operate through the clauses, their dependence, or a corrected decomposition, not around them, so the criteria stay consumed as constraints rather than argued around. If none applies, stay at the product.
+{_CONJUNCTIVE_PRICING_RULE}
 
             6) Final rationale and calibration — integrate outside→inside view
                • Explicitly state: "My base rate was X%. After considering current evidence, I'm moving to Y% because..."
                • Question-specific base rate: the relevant base rate is the historical frequency for questions LIKE THIS ONE (e.g., "how often do German federal elections return X"), not a generic "most things don't happen" prior.
                • Odds and delta check: translate your probability to odds (90% = 9:1, 99% = 99:1) — does it feel right, and would a ±10-point shift still be coherent with the rationale?
                • Trajectory check: consider whether the "status quo" means "nothing changes" or "the current trajectory reaches its natural conclusion" (e.g., a deadline arriving, a trend continuing, a process completing). Justify predictions that diverge from the most likely trajectory.
-               • Anchor on your math: if you computed a probability from data (base rate, frequency, z-score, rate extrapolation, probability union, clause product), your final answer should stay close to that number; a move of more than about 15 points needs a named, specific piece of new evidence. "I'll hedge to 30% because this is a novel situation" is NOT a valid adjustment — either your base rate was wrong (redo the calculation with different inputs) or the base rate stands with minor refinement.
+{_ANCHOR_MATH_RULE}
 
             7) Final checks
                • Bait-and-switch check: does your reasoning address the EXACT question and resolution criteria, not a related-but-different question?
@@ -840,9 +853,7 @@ def multiple_choice_prompt(question: MultipleChoiceQuestion, research: str) -> s
         f"""
         You are a **senior forecaster** preparing a rigorous public report for expert peers.
         {_scoring_sentence(question)} Avoid over-confidence.
-        Use your own expertise and knowledge, not only the provided research — if you know a relevant fact from your
-        training that the research reports don't cover, you may rely on it. You are not required to ground every claim
-        in the research; just be clear when you're drawing on your own knowledge versus the research.
+        {_OWN_KNOWLEDGE_RULE}
         {
             _strong_evidence_market_clause(
                 research=research,
@@ -900,6 +911,7 @@ def multiple_choice_prompt(question: MultipleChoiceQuestion, research: str) -> s
             • Outside-view distribution over options; discuss the historical rate of upsets/unexpected outcomes in this domain and how that affects the distribution.
             • {_REMAINING_EXPOSURE_SENTENCE}
 {_COUNT_IN_PERIOD_REFERENCE_CLASS}
+{_COUNT_PROCESS_RULE}
 {_SOFT_CLOCK_RULE}
 {_HISTORY_DISCHARGED_RULE}
 
@@ -981,9 +993,9 @@ class _ContinuousAxis:
 class _Elicitation:
     """The text that differs between the two ways the template asks for a distribution.
 
-    ``_percentile_elicitation`` is today's text verbatim: the Metaculus render of the numeric and
-    date prompts is pinned byte for byte (``tests/prompts/test_pmf_prompt.py``), so a percentile
-    fill changes only with the operator's say. ``_pmf_elicitation`` is the per-bin wording, which
+    ``_percentile_elicitation`` supplies the percentile wording, with its shared lines pinned in
+    ``tests/prompts/test_pmf_prompt.py`` and its open-bound fields in ``test_open_bound_probabilities.py``.
+    ``_pmf_elicitation`` is the per-bin wording, which
     never names a percentile. The slots whose text also depends on the question kind (the axis
     block, the schema, the final-check lead, the Mantic out-of-range sentence) are built inside
     each elicitation from the view's type.
@@ -1078,19 +1090,37 @@ _UNKNOWN_UNKNOWNS_BULLET = (
     "{tail_instruction} to cover unknown unknowns you can actually name — but not padded out of generic caution."
 )
 
+# Recall is allowed but must be labelled. Receipt: docs/prompts.md "_OWN_KNOWLEDGE_RULE".
+_OWN_KNOWLEDGE_RULE = (
+    "Use your own expertise and knowledge, not only the provided research: if you know a relevant fact from your "
+    "training that the research reports don't cover, you may rely on it, and recalling a base rate or making your "
+    "own estimate is welcome. Label the basis of every number or fact your forecast leans on: (research) when it "
+    "is in the reports above, (recalled, unverified) when it comes from your training, and (my estimate) when you "
+    "inferred or judged it, with a word on how confident you are. Never present a recalled or estimated figure as "
+    "an established fact."
+)
+
+# Explicit tails replace inferred probabilities. Receipt: docs/prompts.md "_OPEN_BOUND_PROBABILITY_RULE".
+_OPEN_BOUND_PROBABILITY_RULE = (
+    "Open-bound probabilities: reason explicitly about how likely the outcome is to fall beyond each specified "
+    "bound: {fields}. These values set the published probability beyond those bounds. These fields are REQUIRED "
+    "for open sides; omit fields for closed sides. Decide these probabilities before your percentiles, then make the "
+    "percentiles agree with them: {consistency_examples}. "
+    "Report your honest decimal probabilities in [0, 1), with their sum below 1, and keep them consistent with "
+    "`declared_percentiles`."
+)
+
 
 # Mantic only, and only for an open bound. Receipt: docs/prompts.md "_MANTIC_OUT_OF_RANGE_RATE_DATE".
 _MANTIC_OUT_OF_RANGE_RATE_DATE = (
     "On this platform about half of past date questions with an open upper bound resolved AFTER it (101 of 188 "
     'in Series 1), so treat "the event has not happened by the upper bound" as a live central case and not a '
-    "tail: if that is your view, your P50 belongs above the upper bound. Keeping every percentile inside the "
-    "displayed range asserts a 1% chance of an out-of-range outcome."
+    "tail: if that is your view, your P50 belongs above the upper bound."
 )
 _MANTIC_OUT_OF_RANGE_RATE_QUANTITY = (
     "On this platform about one in five past quantitative questions resolved outside the displayed range (one "
-    "in four of the discrete ones, one in eight of the continuous ones), so keeping every percentile inside the "
-    "range asserts a 1% chance of an out-of-range outcome; if your view puts more than that beyond an open bound, "
-    "place percentiles beyond it."
+    "in four of the discrete ones, one in eight of the continuous ones), so give each open side the "
+    "out-of-range probability your reasoning supports."
 )
 # The same measured facts for a per-bin question; the action differs (a reserved key, not a percentile), so not a slot fill.
 _MANTIC_OUT_OF_RANGE_RATE_DATE_PMF = (
@@ -1223,7 +1253,7 @@ def _numeric_axis(question: NumericQuestion) -> _ContinuousAxis:
             "qualifying event or measurement is so recent that resolution simply lags, treat that recent value as "
             "the anchor and weight your distribution accordingly."
         ),
-        reference_class_rules=_COUNT_IN_PERIOD_REFERENCE_CLASS,
+        reference_class_rules=f"{_COUNT_IN_PERIOD_REFERENCE_CLASS}{_COUNT_PROCESS_RULE}",
         tail_scenarios=(
             "            - Coherent pathway for unusually low results.\n"
             "            - Coherent pathway for unusually high results."
@@ -1282,8 +1312,48 @@ class _PercentileBlocks(NamedTuple):
     final_check_lead: str
 
 
+_EXAMPLE_TAIL_PROBABILITY: float = 0.03
+
+
+def _open_bound_probability_blocks(question: NumericQuestion) -> tuple[str, str]:
+    nominal_upper, nominal_lower = nominal_bounds(question)
+    if isinstance(question, EpochDateQuestion):
+        lower_bound = format_epoch(nominal_lower, question.date_granularity)
+        upper_bound = format_epoch(nominal_upper, question.date_granularity)
+    else:
+        lower_bound = str(nominal_lower)
+        upper_bound = str(nominal_upper)
+    fields = {
+        field: meaning
+        for field, meaning, is_open in (
+            ("prob_below_lower_bound", f"P(outcome < {lower_bound})", question.open_lower_bound),
+            ("prob_above_upper_bound", f"P(outcome > {upper_bound})", question.open_upper_bound),
+        )
+        if is_open
+    }
+    if not fields:
+        return "", ""
+    # The example block must parse as JSON, so it needs a number, and the number anchors the models'
+    # stated tails. 0.03 sits near our historical escape rate per open side (1.3% to 3.7%); the first
+    # value here, 0.005, was below the structural 1% this field exists to replace.
+    example_fields = "".join(f'\n          "{field}": {_EXAMPLE_TAIL_PROBABILITY},' for field in fields)
+    lowest_two, highest_two = STANDARD_PERCENTILES[:2], STANDARD_PERCENTILES[-2:]
+    consistency_examples = {
+        "prob_below_lower_bound": f"if `prob_below_lower_bound` is 0.04, your {lowest_two[0]:g} and {lowest_two[1]:g} "
+        "percentiles must be values below the lower bound",
+        "prob_above_upper_bound": f"if `prob_above_upper_bound` is 0.04, your {highest_two[0]:g} and {highest_two[1]:g} "
+        "percentiles must be values above the upper bound",
+    }
+    rule = _OPEN_BOUND_PROBABILITY_RULE.format(
+        fields="; ".join(f"`{field}` = {meaning}" for field, meaning in fields.items()),
+        consistency_examples="; ".join(consistency_examples[field] for field in fields),
+    )
+    return example_fields, f"\n        - {rule}"
+
+
 def _numeric_percentile_blocks(question: NumericQuestion) -> _PercentileBlocks:
     nom_upper, nom_lower = nominal_bounds(question)
+    open_bound_fields, open_bound_rule = _open_bound_probability_blocks(question)
     axis_block = "\n".join(
         [
             "        ── Units & Bounds ──",
@@ -1303,11 +1373,12 @@ def _numeric_percentile_blocks(question: NumericQuestion) -> _PercentileBlocks:
     )
     schema_block = f"""\
         Schema (`declared_percentiles` is REQUIRED and MUST contain all {EXPECTED_PERCENTILE_COUNT} standard
-        percentiles — {_STANDARD_PERCENTILES_DECIMAL_CSV}; `outcome_type` is REQUIRED):
+        percentiles — {_STANDARD_PERCENTILES_DECIMAL_CSV}; `outcome_type` is REQUIRED; the values shown are format
+        placeholders, not a suggested distribution):
 
         ```json
         {{
-          "question_type": "numeric",
+          "question_type": "numeric",{open_bound_fields}
           "declared_percentiles": {{
             "0.01": 0.5, "0.025": 1.2, "0.05": 10.1, "0.1": 12.3, "0.2": 23.4, "0.4": 34.5, "0.5": 45.6,
             "0.6": 56.7, "0.8": 67.8, "0.9": 78.9, "0.95": 89.0, "0.975": 123.4, "0.99": 140.2
@@ -1321,7 +1392,7 @@ def _numeric_percentile_blocks(question: NumericQuestion) -> _PercentileBlocks:
           equal); floating-point numbers in the base unit; no scientific notation.
         - `outcome_type`: set to "discrete_integer" if the quantity is inherently a
           whole number (counts, rankings, number of events, number of countries),
-          "continuous" otherwise (temperatures, percentages, dollar amounts, ratios)."""
+          "continuous" otherwise (temperatures, percentages, dollar amounts, ratios).{open_bound_rule}"""
     return _PercentileBlocks(
         axis_block=axis_block,
         schema_block=schema_block,
@@ -1338,6 +1409,7 @@ def _numeric_percentile_blocks(question: NumericQuestion) -> _PercentileBlocks:
 
 def _date_percentile_blocks(question: EpochDateQuestion) -> _PercentileBlocks:
     nom_upper, nom_lower = nominal_bounds(question)
+    open_bound_fields, open_bound_rule = _open_bound_probability_blocks(question)
     granularity = question.date_granularity
     lower_date = format_epoch(nom_lower, granularity)
     upper_date = format_epoch(nom_upper, granularity)
@@ -1366,11 +1438,12 @@ def _date_percentile_blocks(question: EpochDateQuestion) -> _PercentileBlocks:
     one_day = format_epoch(float(example_epochs[len(example_epochs) // 2]), "day")
     schema_block = f"""\
         Schema (`declared_percentiles` is REQUIRED and MUST contain all {EXPECTED_PERCENTILE_COUNT} standard
-        percentiles — {_STANDARD_PERCENTILES_DECIMAL_CSV}):
+        percentiles — {_STANDARD_PERCENTILES_DECIMAL_CSV}; the values shown are format
+        placeholders, not a suggested distribution):
 
         ```json
         {{
-          "question_type": "date",
+          "question_type": "date",{open_bound_fields}
           "declared_percentiles": {{
             {example_rows}
           }}
@@ -1382,7 +1455,7 @@ def _date_percentile_blocks(question: EpochDateQuestion) -> _PercentileBlocks:
           allowed, but not for every percentile, so the 0.01 and 0.99 values must differ. To put
           all of your mass on one day, give increasing UTC timestamps inside that day (e.g.
           {one_day}T02:00:00Z through {one_day}T22:00:00Z). A decrease is rejected, as are a bare
-          year, a month, or a number; write the full calendar date (or UTC timestamp)."""
+          year, a month, or a number; write the full calendar date (or UTC timestamp).{open_bound_rule}"""
     return _PercentileBlocks(
         axis_block=axis_block,
         schema_block=schema_block,
@@ -1395,7 +1468,7 @@ def _date_percentile_blocks(question: EpochDateQuestion) -> _PercentileBlocks:
 
 
 def _percentile_elicitation(view: NumericQuestion) -> _Elicitation:
-    """Thirteen percentiles on the axis: today's text, verbatim."""
+    """Percentiles on the axis, plus explicit probabilities for its open sides."""
     blocks = _date_percentile_blocks(view) if isinstance(view, EpochDateQuestion) else _numeric_percentile_blocks(view)
     return _Elicitation(
         spread_noun="the width of your prediction interval",
@@ -1546,9 +1619,7 @@ def _continuous_prompt(
         {_scoring_sentence(question)} Accuracy **and** calibration
         (especially {elicitation.spread_noun}) are critical; how to set {elicitation.spread_short}
         is step (8) of the template below.
-        Use your own expertise and knowledge, not only the provided research — if you know a relevant fact from your
-        training that the research reports don't cover, you may rely on it. You are not required to ground every claim
-        in the research; just be clear when you're drawing on your own knowledge versus the research.{ts_anchor_clause}
+        {_OWN_KNOWLEDGE_RULE}{ts_anchor_clause}
         {
             _strong_evidence_market_clause(
                 research=research,
@@ -2087,181 +2158,5 @@ def targeted_search_prompt(crux: str, question_text: str, *, is_benchmarking: bo
         Focus on: recent official data, primary sources, quantitative evidence, confirmed
         timelines, and resolution-relevant facts. Include inline citations [source](url)
         for all claims.{benchmarking_warning}
-        """
-    )
-
-
-def gap_fill_analyzer_prompt(
-    question_text: str,
-    resolution_criteria: str | None,
-    fine_print: str | None,
-    first_pass_research: str,
-    *,
-    is_benchmarking: bool = False,
-    max_gaps: int = 5,
-    options: Sequence[str] | None = None,
-) -> str:
-    """Prompt for a cheap model to identify factual gaps in the first-pass research.
-
-    Returns a JSON list of gap objects (or empty list), at most ``max_gaps``, ordered most
-    forecast-moving first (the cap truncates, so order is the ranking). The analyzer fills
-    its slots whatever it is told — since 2026-07-17 it fills every slot on about half of
-    questions and lists three or more gaps on 96% — so the prompt spends its words on WHICH
-    gaps earn a slot rather than on how many to return. Each gap carries three grades
-    (``answerable_now``, ``already_in_first_pass``, ``same_need_as``) that
-    ``research/targeted.py`` ``triage_gaps`` reads to drop a gap before its search is paid
-    for. ``options`` is the MC ballot (see ``_mc_options_line``) — a gap like "no coverage of
-    candidate X" is only findable when the analyzer knows the candidates.
-    """
-    benchmarking_warning = _benchmarking_warning("gap_flagging") if is_benchmarking else ""
-    resolution_block = (resolution_criteria or "(none provided)").strip()
-    fine_print_block = (fine_print or "(none provided)").strip()
-
-    return clean_indents(
-        f"""
-        You are a research-quality auditor. A forecaster has received first-pass research
-        on a question. Your job: identify up to {max_gaps} specific factual gaps where
-        additional targeted search would meaningfully improve the forecast.{benchmarking_warning}
-
-        Only flag a gap if resolving it would change how a superforecaster reasons about the
-        question. DO NOT invent gaps for completeness: each gap is a paid search, and a slot
-        spent on a gap that would not move the forecast is a slot not spent on one that would.
-
-        Gap types to look for:
-
-        1. Unread resolution sources — specific URLs, datasets, or reports named in
-           resolution criteria or fine print that the first pass did not retrieve.
-           These are often authoritative ground truth.
-        2. Missing dates / chronology — first pass says "recently" or "this year" but
-           the question turns on when exactly.
-        3. Unaccessed flagged sources — first pass mentions a URL, PDF, or paywalled
-           source it could not open.
-        4. Missing quantitative specifics — first pass uses vague quantifiers
-           ("high", "several", "many") where the question turns on a number.
-        5. Unresolved contradictions — two sources disagree and the first pass did
-           not fetch a tiebreaker.
-        6. Missing base rate / reference class — the question asks about a class of
-           event but first pass gives anecdotes rather than historical frequency data.
-           Where the question resolves through an institutional rule (an electoral
-           threshold, a quota, an allocation formula, a cut-off score), this includes how
-           that rule actually applied at its most recent real application, as a realized
-           count or outcome — a different fact from the question's own resolution threshold.
-        7. Missing expert opinion — first pass asserts a claim that should have a
-           named expert or institution behind it but does not cite one.
-        8. Stale first-pass info — first pass appears drawn from training data rather
-           than current search (e.g., no {datetime.now(UTC).year} data on a near-term question).
-        9. Missing counter-evidence — first pass is one-sided; a "consider the
-           opposite" search would strengthen the forecast.
-
-        ANSWERABLE NOW. Every gap must be answerable from sources that exist today. When
-        the question resolves off a live data source — a tracker, index, polling or rate
-        average, counter, league table, or dashboard — at least ONE gap must ask what that
-        source reads NOW, in the present tense, because the current reading is the single
-        fact that most often decides these questions. A first pass that already states the
-        source's current reading WITH its as-of date counts as answered: spend the slot on
-        something the briefing lacks, and re-ask only if the stated reading is undated or
-        older than the source's own update cadence. Never phrase a gap as that source's
-        value on the resolution date ("what will <tracker> show on <date>"). If a candidate
-        gap can only be answered by a future observation, rewrite it as the present-tense
-        observable or drop it.
-
-        NULL RESULTS ARE SEARCH OUTCOMES. Where the first pass says it searched and
-        found nothing ("no record found", "no authoritative source located"), treat that
-        as an open question, not as an established negative fact. If the missing record
-        is load-bearing, the gap is to look for it in the specific authoritative place
-        that would hold it — name that source in the search query — and to establish what
-        its silence there would and would not show.
-
-        Order the gaps most forecast-moving first; the list ORDER is the ranking, so the
-        trailing slot holds the gap that would change the answer least. Do NOT add rank
-        fields or scores; keep the schema exactly as below.
-
-        GRADE EVERY GAP. Fill the three grade fields honestly: code reads them and drops a
-        failing gap before its search is paid for. answerable_now is false when the gap can
-        only be answered by an observation not yet made or a result not yet published.
-        already_in_first_pass is true when the first-pass research already states the value
-        or fact with its date. same_need_as
-        is the position (1 = the first gap) of an earlier gap in this list that the same fact
-        from the same source would answer, else null; a dashboard and its monthly summary, or
-        official and preliminary results, are one need and one search.
-
-        Output STRICT JSON, nothing else, matching this schema exactly:
-
-        {{"gaps": [
-            {{
-                "gap": "<specific factual question to resolve>",
-                "why_matters": "<1 sentence on why resolving this would change the forecast>",
-                "search_query": "<suggested search query, concise and specific>",
-                "answerable_now": <true or false>,
-                "already_in_first_pass": <true or false>,
-                "same_need_as": <position of the earlier gap this restates, or null>
-            }}
-        ]}}
-
-        If there are NO meaningful gaps, return {{"gaps": []}}.
-
-        Question:
-        {question_text}
-        {_mc_options_line(options)}
-
-        Resolution criteria:
-        {resolution_block}
-
-        Fine print (often contains resolution sources):
-        {fine_print_block}
-
-        First-pass research:
-        {first_pass_research}
-
-        Return ONLY the JSON object. No preamble, no trailing commentary.
-        """
-    )
-
-
-def gap_fill_search_prompt(
-    gap: str,
-    search_query: str,
-    question_text: str,
-    *,
-    resolution_criteria: str | None,
-    fine_print: str | None,
-    is_benchmarking: bool = False,
-) -> str:
-    """Prompt for a grounded search to resolve one specific gap.
-
-    The resolver reads the question's resolution criteria and fine print, not just its title:
-    a gap is routinely "which of these figures resolves the question", and on q44267 the
-    resolver answered it from a sister question's wording, never having seen this one's
-    criteria (-95.66 spot peer). See ``docs/prompts.md`` "Research-side prompt rules".
-    """
-    benchmarking_warning = _benchmarking_warning("search") if is_benchmarking else ""
-    resolution_block = (resolution_criteria or "(none provided)").strip()
-    fine_print_block = f"\n\nFine print:\n{fine_print.strip()}" if fine_print and fine_print.strip() else ""
-    return clean_indents(
-        f"""
-        You are a research assistant resolving ONE specific factual gap for a forecaster.
-
-        Gap to resolve:
-        {gap}
-
-        Suggested search query (feel free to refine or supplement):
-        {search_query}
-
-        This gap is from forecasting:
-        {question_text}
-
-        Resolution criteria (what the question actually resolves on):
-        {resolution_block}{fine_print_block}
-
-        Search the web for CURRENT, AUTHORITATIVE evidence addressing the gap. If the gap
-        names a specific source or document (e.g., a government report, an SEC filing,
-        a dataset), search for it by name and prioritize it before broadening out.
-
-        GUIDELINES:
-        - Be factual and specific; report what you find, not what you think
-        - Include inline citations for every factual claim (the tool auto-annotates)
-        - If the gap cannot be resolved with available sources, say so explicitly
-        - DO NOT hallucinate sources — only cite what you actually found
-        - DO NOT produce a forecast{benchmarking_warning}
         """
     )

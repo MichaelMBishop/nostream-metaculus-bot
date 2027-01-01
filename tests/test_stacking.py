@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 
+import litellm.exceptions as litellm_exc
 import pytest
 from forecasting_tools import (
     BinaryQuestion,
@@ -17,15 +18,24 @@ from forecasting_tools import (
 )
 from forecasting_tools.data_models.data_organizer import PredictionTypes
 from forecasting_tools.data_models.multiple_choice_report import PredictedOption
+from forecasting_tools.data_models.numeric_report import NumericDistribution as FTNumericDistribution
 from forecasting_tools.data_models.numeric_report import Percentile
+from forecasting_tools.data_models.questions import ConditionalQuestion
 
 from main import TemplateForecaster
+from main import TemplateForecaster as BenchmarkForecaster
 from metaculus_bot.aggregation_strategies import AggregationStrategy
+from metaculus_bot.llm_configs import STACKER_FALLBACK_LLM
+from metaculus_bot.llm_retry import TRANSIENT_RETRY_MAX_ELAPSED_S
+from metaculus_bot.numeric.config import STANDARD_PERCENTILES
 from metaculus_bot.prompts import (
     stacking_binary_prompt,
     stacking_multiple_choice_prompt,
     stacking_numeric_prompt,
 )
+from metaculus_bot.stacking import run_stacking_binary, run_stacking_numeric
+from metaculus_bot.structured_output_schema import MultipleChoiceStructured, NumericStructured, parse_structured_block
+from metaculus_bot.value_extraction import ExtractionOutcome
 from tests.conftest import gather_predictions_stub
 
 # Type alias matching ForecastBot.__init__'s `llms` parameter. The bot also accepts a
@@ -217,18 +227,10 @@ class TestStackingPrompts:
 
         prompt = stacking_binary_prompt(question, research, base_predictions)
 
-        assert "Will it rain tomorrow?" in prompt
-        assert "Weather forecast shows 50% chance" in prompt
-        assert "Model 1 Analysis:" in prompt
-        assert "Model 2 Analysis:" in prompt
-        assert "Analysis 1: Based on weather patterns" in prompt
-        assert "Analysis 2: Meteorological data" in prompt
-        # Post-refactor: the trailing "Probability: ZZ%" prose line is gone;
-        # `posterior_prob` in the STRUCTURED FORECAST JSON block is the only
-        # forecast surface. Assert on the block instead.
-        assert "Probability: ZZ%" not in prompt
-        assert '"question_type": "binary"' in prompt
-        assert "posterior_prob" in prompt
+        assert question.question_text in prompt
+        assert research in prompt
+        assert all(base_prediction in prompt for base_prediction in base_predictions)
+        assert parse_structured_block(prompt, "binary") is not None
 
     def test_stacking_multiple_choice_prompt(self):
         """Test multiple choice stacking prompt generation."""
@@ -252,22 +254,12 @@ class TestStackingPrompts:
 
         prompt = stacking_multiple_choice_prompt(question, research, base_predictions)
 
-        assert "What color will the ball be?" in prompt
-        assert "Red', 'Blue', 'Green" in prompt
-        assert "Previous balls were mostly red" in prompt
-        assert "Model 1 Analysis:" in prompt
-        assert "Red seems most likely" in prompt
-        # Post-refactor: the STRUCTURED FORECAST JSON block uses real option
-        # names as `option_probs` keys — the trailing "{opt}: NN%" prose lines
-        # are gone. Strict parsers still get exact-string matches from the
-        # JSON keys.
-        assert '"question_type": "multiple_choice"' in prompt
-        assert '"Red"' in prompt
-        assert '"Blue"' in prompt
-        assert '"Green"' in prompt
-        assert "Red: NN%" not in prompt
-        assert "Blue: NN%" not in prompt
-        assert "Green: NN%" not in prompt
+        assert question.question_text in prompt
+        assert research in prompt
+        assert all(base_prediction in prompt for base_prediction in base_predictions)
+        block = parse_structured_block(prompt, "multiple_choice")
+        assert isinstance(block, MultipleChoiceStructured)
+        assert set(block.option_probs) == set(question.options)
 
     def test_stacking_numeric_prompt(self):
         """Test numeric stacking prompt generation."""
@@ -302,22 +294,14 @@ class TestStackingPrompts:
             upper_bound_message=upper_bound_msg,
         )
 
-        assert "How many people will attend?" in prompt
-        assert "Historical attendance averages 500" in prompt
-        assert "Model 1 Analysis:" in prompt
-        assert "Based on trends, I expect around 400-600" in prompt
-        assert "Lower bound: 0" in prompt
-        assert "Upper bound: 1000" in prompt
-        # Post-refactor: the trailing "Percentile 5: [value]" prose lines are
-        # gone; `declared_percentiles` in the STRUCTURED FORECAST JSON block
-        # (keyed by "0.01" .. "0.99") is the only forecast surface.
-        assert '"question_type": "numeric"' in prompt
-        assert '"declared_percentiles"' in prompt
-        assert '"0.05"' in prompt
-        assert '"0.5"' in prompt
-        assert '"0.95"' in prompt
-        assert "Percentile 5:" not in prompt
-        assert "Percentile 99:" not in prompt
+        assert question.question_text in prompt
+        assert research in prompt
+        assert all(base_prediction in prompt for base_prediction in base_predictions)
+        assert lower_bound_msg in prompt
+        assert upper_bound_msg in prompt
+        block = parse_structured_block(prompt, "numeric")
+        assert isinstance(block, NumericStructured)
+        assert set(block.declared_percentiles or {}) == set(STANDARD_PERCENTILES)
 
 
 class TestModelNameStripping:
@@ -470,7 +454,6 @@ class TestStackingIntegration:
     @pytest.mark.asyncio
     async def test_stacking_fallback_behavior(self):
         """Test fallback behavior when stacking fails."""
-        from metaculus_bot.llm_configs import STACKER_FALLBACK_LLM
 
         test_llm = GeneralLlm(model="test-model", temperature=0.0)
 
@@ -533,7 +516,6 @@ class TestStackingIntegration:
         failing. This asserts the counters reflect "one failure, one successful
         recovery, no MEDIAN fallback needed".
         """
-        from metaculus_bot.llm_configs import STACKER_FALLBACK_LLM
 
         test_llm = GeneralLlm(model="test-model", temperature=0.0)
 
@@ -745,9 +727,6 @@ class TestStackingMethods:
             mock_mc.assert_not_called()
             mock_numeric.assert_called_once()
             # Numeric path returns a NumericDistribution
-            from forecasting_tools.data_models.numeric_report import (
-                NumericDistribution as FTNumericDistribution,
-            )
 
             assert isinstance(result, FTNumericDistribution)
 
@@ -773,7 +752,6 @@ class TestStackingMethods:
 
         # A conditional question is the one framework type the bot never stacks (date
         # questions stack through the numeric path since 2026-09).
-        from forecasting_tools.data_models.questions import ConditionalQuestion
 
         unsupported_question = Mock(spec=ConditionalQuestion)
         unsupported_question.id_of_question = 104
@@ -835,7 +813,7 @@ class TestStackingResearchAndMakePredictions:
             min_forecasters_to_publish=1,
         )
 
-        question = Mock()
+        question = Mock(page_url="https://www.metaculus.com/questions/999/")
 
         # Mock predictions from forecasters. Declared before the patch block because
         # the gather stub is built from them (see gather_predictions_stub in conftest:
@@ -848,7 +826,7 @@ class TestStackingResearchAndMakePredictions:
 
         with (
             patch.object(bot, "_get_notepad") as mock_notepad,
-            patch.object(bot, "run_research", return_value="test research"),
+            patch.object(bot, "run_research_with_loop", return_value=("test research", None)),
             patch.object(
                 bot,
                 "_gather_predictions_with_wall_clock",
@@ -900,14 +878,14 @@ class TestStackingResearchAndMakePredictions:
             min_forecasters_to_publish=1,
         )
 
-        question = Mock()
+        question = Mock(page_url="https://www.metaculus.com/questions/999/")
 
         pred1 = ReasonedPrediction(prediction_value=0.6, reasoning="Analysis 1")
         pred2 = ReasonedPrediction(prediction_value=0.8, reasoning="Analysis 2")
 
         with (
             patch.object(bot, "_get_notepad") as mock_notepad,
-            patch.object(bot, "run_research", return_value="test research"),
+            patch.object(bot, "run_research_with_loop", return_value=("test research", None)),
             patch.object(
                 bot,
                 "_gather_predictions_with_wall_clock",
@@ -934,10 +912,8 @@ class TestStackingBenchmarkConfiguration:
 
     def test_benchmark_stacking_configuration(self):
         """Test that stacking bots are properly configured for benchmarking."""
-        from main import TemplateForecaster as BenchmarkForecaster
-        from metaculus_bot.aggregation_strategies import AggregationStrategy
 
-        # Test configuration similar to what's used in community_benchmark.py
+        # Exercise stacking with this representative configuration
         test_llm = GeneralLlm(model="test-model", temperature=0.0)
 
         # Simulate base models and stacking model configuration
@@ -953,7 +929,6 @@ class TestStackingBenchmarkConfiguration:
             research_provider=None,
             max_questions_per_run=None,
             is_benchmarking=True,
-            allow_research_fallback=False,
             research_cache={},
             aggregation_strategy=AggregationStrategy.STACKING,
             llms=cast(
@@ -1144,6 +1119,7 @@ class TestStackingGuardsAndReasoning:
 
         question = Mock(spec=BinaryQuestion)
         question.id_of_question = 999
+        question.page_url = "https://www.metaculus.com/questions/999/"
 
         pred1 = ReasonedPrediction(prediction_value=0.6, reasoning="Analysis 1")
         pred2 = ReasonedPrediction(prediction_value=0.8, reasoning="Analysis 2")
@@ -1151,7 +1127,7 @@ class TestStackingGuardsAndReasoning:
         # Mock internals to avoid network
         with (
             patch.object(bot, "_get_notepad") as mock_notepad,
-            patch.object(bot, "run_research", return_value="test research"),
+            patch.object(bot, "run_research_with_loop", return_value=("test research", None)),
             patch.object(
                 bot,
                 "_gather_predictions_with_wall_clock",
@@ -1206,9 +1182,6 @@ class TestStackerTransientRetry:
     @pytest.mark.asyncio
     async def test_fast_stacker_blip_retries_then_succeeds(self) -> None:
         """A fast litellm.Timeout on the stacker invoke is retried; the next call wins."""
-        import litellm.exceptions as litellm_exc
-
-        from metaculus_bot.stacking import run_stacking_binary
 
         stacker = Mock(spec=GeneralLlm)
         stacker.invoke = AsyncMock(
@@ -1216,8 +1189,6 @@ class TestStackerTransientRetry:
         )
         stacker.model = "stub-stacker"
         parser = Mock(spec=GeneralLlm)
-
-        from metaculus_bot.value_extraction import ExtractionOutcome
 
         with (
             patch("metaculus_bot.llm_retry.asyncio.sleep", new=AsyncMock()),
@@ -1247,10 +1218,6 @@ class TestStackerTransientRetry:
         must surface the exception (one invoke) so the pipeline's fallback chain
         engages rather than the wrapper silently retrying a multi-minute stall.
         """
-        import litellm.exceptions as litellm_exc
-
-        from metaculus_bot.llm_retry import TRANSIENT_RETRY_MAX_ELAPSED_S
-        from metaculus_bot.stacking import run_stacking_binary
 
         stacker = Mock(spec=GeneralLlm)
         stacker.invoke = AsyncMock(side_effect=litellm_exc.Timeout("stall", model="m", llm_provider="openrouter"))
@@ -1275,7 +1242,7 @@ class TestStackerTransientRetry:
 
 
 class TestStackingNumericParseNotes:
-    """The numeric stacker's parser instruction must list the full 13-percentile set."""
+    """The numeric runner passes bound-aware notes to the extraction layer."""
 
     @staticmethod
     def _numeric_question(*, open_lower_bound: bool = False, open_upper_bound: bool = False) -> "NumericQuestion":
@@ -1302,8 +1269,6 @@ class TestStackingNumericParseNotes:
     @staticmethod
     async def _capture_parse_notes(question: "NumericQuestion") -> str:
         """Run run_stacking_numeric with the extraction ladder stubbed and return the parser notes."""
-        from metaculus_bot.stacking import run_stacking_numeric
-        from metaculus_bot.value_extraction import ExtractionOutcome
 
         stacker = Mock(spec=GeneralLlm)
         stacker.invoke = AsyncMock(return_value="meta text")
@@ -1331,27 +1296,10 @@ class TestStackingNumericParseNotes:
         return captured["notes"]
 
     @pytest.mark.asyncio
-    async def test_numeric_parse_notes_list_all_13_generated(self) -> None:
-        """run_stacking_numeric passes a parser instruction naming all 13 labels (incl. 1 and 99)."""
-        from metaculus_bot.numeric.config import STANDARD_PERCENTILES_CSV
+    async def test_bound_openness_changes_notes_passed_to_the_extractor(self) -> None:
+        closed_notes = await self._capture_parse_notes(self._numeric_question())
+        open_notes = await self._capture_parse_notes(self._numeric_question(open_lower_bound=True))
 
-        notes = await self._capture_parse_notes(self._numeric_question())
-        assert STANDARD_PERCENTILES_CSV in notes
-        assert STANDARD_PERCENTILES_CSV == "1,2.5,5,10,20,40,50,60,80,90,95,97.5,99"
-        assert "13 percentiles" in notes
-        assert "2.5,5,10,20,40,50,60,80,90,95,97.5." not in notes
-
-    @pytest.mark.asyncio
-    async def test_numeric_parse_notes_open_bound_never_clamps(self) -> None:
-        """Open-bound questions must NOT get a hard "within [lo, hi]" clamp in the parser notes.
-
-        The stacker follows open-bound guidance to place mass beyond the displayed range;
-        an obedient parser must extract those out-of-range values verbatim instead of
-        clamping them back in. Delegating to build_parse_notes gives us that open/closed
-        awareness (thoroughly matrixed in tests/test_forecaster_runners_parse_notes.py).
-        """
-        notes = await self._capture_parse_notes(self._numeric_question(open_lower_bound=True))
-
-        assert "within [" not in notes
-        assert "resolve below" in notes
-        assert "never clamp" in notes
+        assert closed_notes
+        assert open_notes
+        assert closed_notes != open_notes

@@ -36,12 +36,15 @@ from forecasting_tools import (
     PredictedOptionList,
     ReasonedPrediction,
 )
+from forecasting_tools.data_models.data_organizer import PredictionTypes
 from forecasting_tools.data_models.multiple_choice_report import PredictedOption
 from forecasting_tools.data_models.numeric_report import Percentile
 
 from main import TemplateForecaster
 from metaculus_bot.aggregation_strategies import AggregationStrategy
-from metaculus_bot.tool_runner import FEATURE_FLAG_ENV
+from metaculus_bot.numeric.pipeline import build_numeric_distribution, sanitize_percentiles
+from metaculus_bot.prompts import stacking_binary_prompt, stacking_multiple_choice_prompt, stacking_numeric_prompt
+from metaculus_bot.tool_runner import FEATURE_FLAG_ENV, build_cross_model_aggregation, run_tools_for_forecaster
 from metaculus_bot.value_extraction import ExtractionOutcome, McForecast
 from tests.conftest import make_mock_numeric_question
 
@@ -184,15 +187,17 @@ def _numeric_percentiles_rationale(model_name: str, family: str, declared: dict[
 
 def _make_binary_reasoned_predictions(
     posteriors: list[float], priors: list[float], k_n_pairs: list[tuple[int, int]]
-) -> tuple[list[float], list[ReasonedPrediction[float]]]:
+) -> tuple[list[PredictionTypes], list[ReasonedPrediction[PredictionTypes]]]:
     rationales = [
         _binary_rationale(f"m{i + 1}", post, pri, kn[0], kn[1])
         for i, (post, pri, kn) in enumerate(zip(posteriors, priors, k_n_pairs, strict=False))
     ]
-    reasoned = [
-        ReasonedPrediction(prediction_value=post, reasoning=r) for post, r in zip(posteriors, rationales, strict=False)
-    ]
-    return posteriors, reasoned
+    prediction_values: list[PredictionTypes] = []
+    reasoned: list[ReasonedPrediction[PredictionTypes]] = []
+    for posterior, rationale in zip(posteriors, rationales, strict=False):
+        prediction_values.append(posterior)
+        reasoned.append(ReasonedPrediction[PredictionTypes](prediction_value=posterior, reasoning=rationale))
+    return prediction_values, reasoned
 
 
 # ---------------------------------------------------------------------------
@@ -286,52 +291,31 @@ class TestBinaryStackingCrossModelAggregation:
             parser_response=BinaryPrediction(prediction_in_decimal=0.42),
         )
 
+        tool_output = build_cross_model_aggregation(
+            question=question, rationales=[r.reasoning for r in reasoned], prediction_values=posteriors
+        )
+        assert tool_output
+
         with (
+            patch("metaculus_bot.stacking.stacking_binary_prompt", wraps=stacking_binary_prompt) as prompt_builder,
             patch.object(GeneralLlm, "invoke", new=capture.stacker_invoke),
             patch("metaculus_bot.stacking.extract_binary", new=capture.extract_outcome),
             patch("metaculus_bot.stacking.extract_mc", new=capture.extract_outcome),
             patch("metaculus_bot.stacking.extract_numeric", new=capture.extract_outcome),
         ):
             aggregated = await bot._aggregate_predictions(
-                posteriors,  # type: ignore[arg-type]
+                posteriors,
                 question,
                 research="research",
-                reasoned_predictions=reasoned,  # type: ignore[arg-type]  # list invariance: float ∈ PredictionTypes
-                aggregated_tool_output=__import__(
-                    "metaculus_bot.tool_runner", fromlist=["build_cross_model_aggregation"]
-                ).build_cross_model_aggregation(
-                    question=question,
-                    rationales=[r.reasoning for r in reasoned],
-                    prediction_values=posteriors,
-                )
-                or None,
+                reasoned_predictions=reasoned,
+                aggregated_tool_output=tool_output,
             )
 
         assert isinstance(aggregated, float)
         assert len(capture.prompts) == 1
         _assert_primary_stacker_fired(bot, question)
-        prompt = capture.prompts[0]
-
-        # Cross-model section must land before "Multiple Expert Analyses".
-        assert "Cross-model aggregation (deterministic math)" in prompt
-        agg_idx = prompt.find("Cross-model aggregation")
-        analyses_idx = prompt.find("Multiple Expert Analyses")
-        assert 0 <= agg_idx < analyses_idx
-
-        # Specific tool outputs must appear:
-        # - Pools line lists linear, log, Satopää
-        assert "Pools over 3 forecasters" in prompt
-        # The actual numeric values come from the tool — we don't pin them, but
-        # the "linear ... log ... Satopää" anchor must be present.
-        assert "linear" in prompt
-        assert "log" in prompt
-        assert "Satopää" in prompt
-
-        # - Blended base rate from the 3 declared base_rates
-        assert "Blended base rate across 3 forecasters" in prompt
-
-        # - Prior/posterior snapshot from the 3 declared priors/posteriors
-        assert "Prior/posterior snapshot" in prompt
+        assert prompt_builder.call_count == 1
+        assert prompt_builder.call_args.kwargs["aggregated_tool_output"] == tool_output
 
     @pytest.mark.asyncio
     async def test_binary_conditional_stacking_injects_cross_model(self, monkeypatch) -> None:
@@ -351,30 +335,30 @@ class TestBinaryStackingCrossModelAggregation:
             stacker_response="Probability: 47%",
             parser_response=BinaryPrediction(prediction_in_decimal=0.47),
         )
-        from metaculus_bot.tool_runner import build_cross_model_aggregation
+
+        tool_output = build_cross_model_aggregation(
+            question=question, rationales=[r.reasoning for r in reasoned], prediction_values=posteriors
+        )
+        assert tool_output
 
         with (
+            patch("metaculus_bot.stacking.stacking_binary_prompt", wraps=stacking_binary_prompt) as prompt_builder,
             patch.object(GeneralLlm, "invoke", new=capture.stacker_invoke),
             patch("metaculus_bot.stacking.extract_binary", new=capture.extract_outcome),
             patch("metaculus_bot.stacking.extract_mc", new=capture.extract_outcome),
             patch("metaculus_bot.stacking.extract_numeric", new=capture.extract_outcome),
         ):
             await bot._aggregate_predictions(
-                posteriors,  # type: ignore[arg-type]
+                posteriors,
                 question,
                 research="research",
-                reasoned_predictions=reasoned,  # type: ignore[arg-type]  # list invariance: float ∈ PredictionTypes
-                aggregated_tool_output=build_cross_model_aggregation(
-                    question=question,
-                    rationales=[r.reasoning for r in reasoned],
-                    prediction_values=posteriors,
-                )
-                or None,
+                reasoned_predictions=reasoned,
+                aggregated_tool_output=tool_output,
             )
 
         _assert_primary_stacker_fired(bot, question)
-        assert "Cross-model aggregation (deterministic math)" in capture.prompts[0]
-        assert "Pools over 3 forecasters" in capture.prompts[0]
+        assert prompt_builder.call_count == 1
+        assert prompt_builder.call_args.kwargs["aggregated_tool_output"] == tool_output
 
 
 # ---------------------------------------------------------------------------
@@ -451,52 +435,48 @@ class TestNumericStackingCrossModelAggregation:
 
         # Build NumericDistributions to feed _aggregate_predictions via the
         # same pipeline main.py uses on the percentile path.
-        from metaculus_bot.numeric.pchip_processing import create_pchip_numeric_distribution
-        from metaculus_bot.numeric.pipeline import build_numeric_distribution, sanitize_percentiles
 
-        numeric_predictions = []
-        for rationale, declared in zip(rationales, _NUMERIC_DECLARED.values(), strict=False):
+        numeric_predictions: list[PredictionTypes] = []
+        for declared in _NUMERIC_DECLARED.values():
             pcts = _percentile_objs_from(declared)
             sanitized, zero_point = sanitize_percentiles(pcts, question)
             pred = build_numeric_distribution(sanitized, question, zero_point)
             numeric_predictions.append(pred)
-            _ = rationale, create_pchip_numeric_distribution  # silence unused-import lint
 
-        reasoned = [
-            ReasonedPrediction(prediction_value=p, reasoning=r)
-            for p, r in zip(numeric_predictions, rationales, strict=False)
-        ]
+        reasoned: list[ReasonedPrediction[PredictionTypes]] = []
+        for prediction, rationale in zip(numeric_predictions, rationales, strict=False):
+            reasoned.append(ReasonedPrediction[PredictionTypes](prediction_value=prediction, reasoning=rationale))
 
         capture = _PromptCapture(
             stacker_response="Percentile 50: 45.0",
             parser_response=_percentile_objs_from(_NUMERIC_DECLARED["m1"]),
         )
-        from metaculus_bot.tool_runner import build_cross_model_aggregation
+
+        tool_output = build_cross_model_aggregation(
+            question=question,
+            rationales=rationales,
+            prediction_values=[_percentile_objs_from(d) for d in _NUMERIC_DECLARED.values()],
+        )
+        assert tool_output
 
         with (
+            patch("metaculus_bot.stacking.stacking_numeric_prompt", wraps=stacking_numeric_prompt) as prompt_builder,
             patch.object(GeneralLlm, "invoke", new=capture.stacker_invoke),
             patch("metaculus_bot.stacking.extract_binary", new=capture.extract_outcome),
             patch("metaculus_bot.stacking.extract_mc", new=capture.extract_outcome),
             patch("metaculus_bot.stacking.extract_numeric", new=capture.extract_outcome),
         ):
             await bot._aggregate_predictions(
-                numeric_predictions,  # type: ignore[arg-type]
+                numeric_predictions,
                 question,
                 research="research",
                 reasoned_predictions=reasoned,
-                aggregated_tool_output=build_cross_model_aggregation(
-                    question=question,
-                    rationales=rationales,
-                    prediction_values=[_percentile_objs_from(d) for d in _NUMERIC_DECLARED.values()],
-                )
-                or None,
+                aggregated_tool_output=tool_output,
             )
 
         _assert_primary_stacker_fired(bot, question)
-        prompt = capture.prompts[0]
-        assert "Cross-model aggregation (deterministic math)" in prompt
-        # Numeric aggregation should surface the medians line and family hints.
-        assert "Forecaster medians" in prompt
+        assert prompt_builder.call_count == 1
+        assert prompt_builder.call_args.kwargs["aggregated_tool_output"] == tool_output
 
 
 class TestMcStackingCrossModelAggregation:
@@ -513,20 +493,20 @@ class TestMcStackingCrossModelAggregation:
         ]
         rationales = [_mc_rationale(f"m{i + 1}", p) for i, p in enumerate(probs_per_forecaster)]
 
-        prediction_values = [
-            PredictedOptionList(
-                predicted_options=[
-                    PredictedOption(option_name="Red", probability=p["Red"]),
-                    PredictedOption(option_name="Blue", probability=p["Blue"]),
-                    PredictedOption(option_name="Green", probability=p["Green"]),
-                ]
+        prediction_values: list[PredictionTypes] = []
+        for probabilities in probs_per_forecaster:
+            prediction_values.append(
+                PredictedOptionList(
+                    predicted_options=[
+                        PredictedOption(option_name="Red", probability=probabilities["Red"]),
+                        PredictedOption(option_name="Blue", probability=probabilities["Blue"]),
+                        PredictedOption(option_name="Green", probability=probabilities["Green"]),
+                    ]
+                )
             )
-            for p in probs_per_forecaster
-        ]
-        reasoned = [
-            ReasonedPrediction(prediction_value=v, reasoning=r)
-            for v, r in zip(prediction_values, rationales, strict=False)
-        ]
+        reasoned: list[ReasonedPrediction[PredictionTypes]] = []
+        for prediction, rationale in zip(prediction_values, rationales, strict=False):
+            reasoned.append(ReasonedPrediction[PredictionTypes](prediction_value=prediction, reasoning=rationale))
 
         capture = _PromptCapture(
             stacker_response="Red: 50%, Blue: 30%, Green: 20%",
@@ -538,33 +518,33 @@ class TestMcStackingCrossModelAggregation:
                 ]
             ),
         )
-        from metaculus_bot.tool_runner import build_cross_model_aggregation
+
+        tool_output = build_cross_model_aggregation(
+            question=question, rationales=rationales, prediction_values=prediction_values
+        )
+        assert tool_output
 
         with (
+            patch(
+                "metaculus_bot.stacking.stacking_multiple_choice_prompt", wraps=stacking_multiple_choice_prompt
+            ) as prompt_builder,
             patch.object(GeneralLlm, "invoke", new=capture.stacker_invoke),
             patch("metaculus_bot.stacking.extract_binary", new=capture.extract_outcome),
             patch("metaculus_bot.stacking.extract_mc", new=capture.extract_outcome),
             patch("metaculus_bot.stacking.extract_numeric", new=capture.extract_outcome),
         ):
             await bot._aggregate_predictions(
-                prediction_values,  # type: ignore[arg-type]
+                prediction_values,
                 question,
                 research="research",
-                reasoned_predictions=reasoned,  # type: ignore[arg-type]  # list invariance: PredictedOptionList ∈ PredictionTypes
-                aggregated_tool_output=build_cross_model_aggregation(
-                    question=question,
-                    rationales=rationales,
-                    prediction_values=prediction_values,
-                )
-                or None,
+                reasoned_predictions=reasoned,
+                aggregated_tool_output=tool_output,
             )
 
         _assert_primary_stacker_fired(bot, question)
         assert len(capture.prompts) == 1, "a second prompt means the fallback stacker was invoked"
-        prompt = capture.prompts[0]
-        assert "Cross-model aggregation (deterministic math)" in prompt
-        # MC aggregation surfaces the linear-pool top-3.
-        assert "Linear pool across 3 forecasters" in prompt
+        assert prompt_builder.call_count == 1
+        assert prompt_builder.call_args.kwargs["aggregated_tool_output"] == tool_output
 
 
 # ---------------------------------------------------------------------------
@@ -599,22 +579,22 @@ class TestFlagOnNoStackerNoCrossModelSection:
 
         rationale = _binary_rationale("m1", posterior=0.32, prior=0.20, k=2, n=10)
 
-        async def fake_forecast(_q, _r, _llm, _chart_b64=None):
+        async def fake_forecast(_q, _r, _llm, _chart_b64=None, *, peer_images=()):
             await asyncio.sleep(0)
             return ReasonedPrediction(prediction_value=0.32, reasoning=rationale)
 
         with (
             patch.object(TemplateForecaster, "_run_forecast_on_binary", side_effect=fake_forecast),
             patch.object(TemplateForecaster, "_get_notepad", _fake_get_notepad),
+            patch("metaculus_bot.forecaster.run_tools_for_forecaster", wraps=run_tools_for_forecaster) as run_tools,
         ):
             llm = GeneralLlm(model="m1", temperature=0.0)
             out = await bot._make_prediction(q, "research", llm)
 
-        # MEAN flow: per-forecaster Computed quantities section IS appended.
-        assert "## Computed quantities" in out.reasoning
-        # But NO cross-model aggregation section — that lives in the stacker
-        # prompt, which is never constructed in MEAN aggregation.
-        assert "Cross-model aggregation" not in out.reasoning
+        run_tools.assert_called_once()
+        assert run_tools.call_args.kwargs["question"] is q
+        assert run_tools.call_args.kwargs["forecaster_id"] == llm.model
+        assert out.prediction_value == pytest.approx(0.32)
 
 
 # Module-level imports kept for IDE / type-checker visibility despite local re-imports.

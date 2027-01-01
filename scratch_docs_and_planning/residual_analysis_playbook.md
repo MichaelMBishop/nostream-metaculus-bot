@@ -61,6 +61,16 @@ stale archive silently drops recent questions and receipts. Non-negotiable first
   the builder. Invoke the maintained API directly; there is no integrated multi-source round
   CLI or round-owned driver script.
 
+- Model ability fitting is an optional, default-off lane. After assembling the round, explicitly
+  call `fit_round_ability(dataset, index_dir=Path("backtests/trace_index"))` from
+  `metaculus_bot.performance_analysis.round_ability` to run it. Build the trace index from this
+  round and the current telemetry archive first; rebuild after re-resolutions. No fit occurs
+  during round construction or output writing, and omitting `index_dir` performs no work.
+  The fit uses rankable Metaculus members on this round's question IDs and writes standard
+  ability tables, diagnostics and coverage to `<round_dir>/model_ability/`. Inspect missing
+  member coverage and shared fit exclusions alongside diagnostics. See `docs/performance_analysis.md`
+  "Optional ability fit for a round" for the input contract and fitting arguments.
+
 - Reuse verified-complete baselines from prior rounds (each round's README records which pulls
   are safe to reuse and why).
 - Era-tag every record on `bot_comment_created_at` (submission time) against the era map.
@@ -89,7 +99,7 @@ stale archive silently drops recent questions and receipts. Non-negotiable first
 The standing set, each reconciling explicitly with the prior round's same-named dim doc
 (agree / disagree / refine + why):
 
-- numeric width + PIT (width_monitor eras, cov80/cov50/cov@10, PIT std, band-miss lo/hi)
+- numeric width + PIT (width_monitor eras, cov80/cov50/cov@10, PIT std, band-miss lo/hi), plus the per-member 5th-to-95th-percentile interval-coverage table by era
 - binary + MC calibration (Beta-Binomial CIs per bucket, slope/intercept by era)
 - per-model (through `per_model_cohort`; **ex-floor means + declared-band miss rates** —
   the −219.97 log-score floor censoring once flipped a worst-member conclusion)
@@ -105,6 +115,12 @@ The standing set, each reconciling explicitly with the prior round's same-named 
   peer over `all` / `last_N` / `last_90d` / `current_clamp_regime` / `triple_era` and the disjoint `era_*`
   slices; a floor fitted on older records must carry into the window (a fit that moves nothing is
   vacuous, not a pass); a candidate looser than the in-force clamp is CENSORED, read `cen` / `cen_m` bounds
+- loss attribution (`performance_analysis.loss_attribution`; run on `<round>/perf_all_tagged.json`):
+  `uv run python -m metaculus_bot.performance_analysis.loss_attribution --cached <round>/perf_all_tagged.json
+  --exclude-qids known_bug,degraded_run,partial_degraded --telemetry-archive backtests/telemetry_archive
+  --out <round>/loss_attribution`. Read points-lost bins beside the outcome-blind confidence bins, then review
+  CORP calibration and discrimination diagnostics, ghost distance comparisons, and the per-section exclusion counts;
+  see `docs/performance_analysis.md` "Loss attribution" for interpretation, units, and decision history
 - era scoreboard and era gap (`performance_analysis.era_gap`; `--strict` plus one unfiltered, treated
   era = the live roster, comparison era = the one it replaced; sub-era arms via `--era-field
   triple_subera_fine`, the coarse `config_era` being the default): per-arm spot mean / median / frac neg with
@@ -118,6 +134,8 @@ The standing set, each reconciling explicitly with the prior round's same-named 
   type-adjusted gap without the horizon-matched one beside it (2026-09-09: +10.71 became +8.19), and never
   reopen an underperformance flag on a positive gap. `docs/performance_analysis.md` "The era gap and the
   horizon confound".
+- partially pooled spot-peer estimates by question type and era: run `performance_analysis.type_pooling` on the
+  tagged dataset and review its sampler diagnostics; see `docs/performance_analysis.md` "Partial pooling across type and era".
 
 ## Phase 4 — Per-question tracing (the centerpiece; often the highest-value output)
 
@@ -177,7 +195,7 @@ after clustering (same-day resolutions share a world state).
 
 ## Standing gotchas (each has burned a round at least once)
 
-- **The tournament ranks on SPOT PEER; `peer_score` is `spot_peer_score × coverage`.**
+- **The tournament ranks on SPOT PEER; `peer_score` is roughly `spot_peer_score × coverage` on 3-hour bot windows only** (on weeks-long Cup windows it diverges, q45920: spot −0.69, peer −11.56).
   Never rank, aggregate, or headline on the coverage-scaled figure — the bot submits once
   and never revises, so its coverage is mostly submission timing, and the scaling flatters
   misses (q44872: peer −15.0 vs spot peer −38.8). Read platform scores through

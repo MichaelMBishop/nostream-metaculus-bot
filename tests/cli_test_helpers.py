@@ -117,7 +117,7 @@ def _cli_main_test_mode(
             # TemplateForecaster(...) call returns our stub
             patch("metaculus_bot.cli.TemplateForecaster", forecaster_class),
             # ``get_question_by_url`` hands back a Mock so list construction doesn't explode.
-            patch("metaculus_bot.cli.MetaculusApi", MagicMock()),
+            patch("metaculus_bot.cli.METACULUS_CLIENT", MagicMock()),
             # The real hardening permanently mutates MetaculusClient, leaking into every later test in the session.
             patch("metaculus_bot.cli.apply_publish_hardening"),
             patch("metaculus_bot.cli.apply_fetch_hardening"),
@@ -222,7 +222,6 @@ class _RealAlertableCountBot(MagicMock):
     _degradation_snapshot = TemplateForecaster._degradation_snapshot
     _research_provider_failure_count = TemplateForecaster._research_provider_failure_count
     _summarizer_failure_count = TemplateForecaster._summarizer_failure_count
-    _gap_fill_v1_error_count = TemplateForecaster._gap_fill_v1_error_count
     _gap_fill_v2_error_count = TemplateForecaster._gap_fill_v2_error_count
     _prediction_market_degraded_count = TemplateForecaster._prediction_market_degraded_count
     _prediction_market_source_loss_count = TemplateForecaster._prediction_market_source_loss_count

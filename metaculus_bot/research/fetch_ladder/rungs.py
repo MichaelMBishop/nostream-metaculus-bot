@@ -17,6 +17,9 @@ from dataclasses import replace
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
+from google.genai.errors import APIError as GeminiAPIError
+
 from metaculus_bot.constants import (
     DOCUMENT_TEXT_PDF_MAX_BYTES,
     GAP_FILL_V2_READER_MODEL,
@@ -112,7 +115,7 @@ def _impersonate_rung_applies(direct: FetchResult) -> bool:
     ``blocked`` shape: absent from ``_NON_OK_FETCH_STATUS``, it falls through to ``error``. A 200
     carrying a challenge or throttle interstitial is not a representable trigger today, because
     Tier 1 has no throttle-phrase check (only gap-fill v2's ``fetch_outcomes`` has one) and such a
-    page classifies as ``js_wall`` or ``thin_page``; FUTURE.md carries that entry, and the
+    page classifies as ``js_wall`` or ``thin_page``; the retired design log (git history) carries that entry, and the
     ``error`` with ``failure_class="tls"`` widening nothing has measured.
     """
     return direct.status == "blocked" and direct.http_status in impersonated_fetch.IMPERSONATE_TRIGGER_STATUSES
@@ -135,7 +138,7 @@ async def _impersonated_body_outcome(response: ImpersonatedResponse, ctx: contex
     No meta-refresh hop. :func:`_resolution_html_outcome` runs one after a no-content
     classification; following it from here would mean deciding which transport dials the target
     and re-entering the whole hop loop from inside a rung, so this router calls
-    :func:`_classify_html_body` directly (FUTURE.md carries the entry).
+    :func:`_classify_html_body` directly (the retired design log (git history) carries the entry).
 
     The page's own context, not :func:`_aux_ctx`. The Wayback and derived-feed rungs use the
     child context because they fetch a DIFFERENT URL on the page's behalf and must not let that
@@ -145,7 +148,7 @@ async def _impersonated_body_outcome(response: ImpersonatedResponse, ctx: contex
     file's own words "the hop got us the bytes, the local read is what the text came from".
     """
     # `_classify_body` rather than its hop-following sibling: this rung owns no redirect loop, and
-    # following one would mean deciding which transport dials the target (FUTURE.md has the entry).
+    # following one would mean deciding which transport dials the target (the retired design log (git history) has the entry).
     outcome = await classify._classify_body(
         response.body, response.url, response.content_type, ctx, http_status=response.status
     )
@@ -474,9 +477,9 @@ async def _rendered_rung(
 
     Runs from the escalation ladder, outside the aiohttp response context, so no response is
     held open across a 12-35 s render. It does NOT run outside the per-host gate: the transport
-    re-acquires the same loop-wide ``Semaphore(1)`` for the URL's host and holds it across the
+    re-acquires the same loop-wide gate for the URL's host and holds it across the
     launch-cap queue, the launch, the navigation, the settle and the teardown, because Chromium
-    dials that host itself. Both acquires are unbounded by design (FUTURE.md item 5), which is
+    dials that host itself. Both acquires are unbounded by design (backlog task-14 "The 45 s resolution-source wall discards pages that already succeeded"), which is
     why the transport recomputes the navigation budget only once both are held.
 
     Self-bounding on the shared pattern: skipped below ``RESOLUTION_SOURCE_RENDER_MIN_BUDGET_S``
@@ -594,7 +597,13 @@ async def _rendered_rung(
         remaining_wall_s=ctx.rung_budget_s(),
         pol=ctx.policy,
     )
-    classify.capture_html_read(ctx, classified)
+    classify.record_html_capture(
+        classified,
+        retrieval_method="rendered",
+        content_type=page.content_type or "text/html",
+        raw_body=page.html.encode("utf-8", errors="replace"),
+    )
+    classify.capture_html_read(ctx, classified, aliases=(direct.url,))
     if classified.result.chrome_metric_withheld:
         # The metric withheld the rendered DOM's extraction. `chrome_metric_withholds` counts a
         # withhold anywhere on the URL's ladder, and a js_wall direct fetch had nothing for the
@@ -722,7 +731,7 @@ _WAYBACK_TRIGGER_STATUSES: frozenset[FetchStatus] = frozenset({"blocked", "error
 
 # A body an archived copy is no more readable than the live one, so the archive adds nothing: a
 # declared image, which only a model read can turn into text at all.
-_WAYBACK_EXCLUDED_REASONS: frozenset[FetchStatusReason] = frozenset({"image_needs_reader"})
+_WAYBACK_EXCLUDED_REASONS: frozenset[FetchStatusReason] = frozenset({"image_needs_reader", "image_reader_failed"})
 
 
 def _wayback_rung_applies(direct: FetchResult, pol: LadderPolicy) -> bool:
@@ -835,21 +844,11 @@ async def _wayback_snapshot_result(
     assert parsed is not None
     assert age_days is not None
     lead = wayback_lead(parsed, age_days, direct.status)
-    result = FetchResult(
+    # Everything else the read established rides along, as it does when the run cache re-presents it.
+    result = replace(
+        snapshot,
         url=url,
-        status="success",
         text=resolution_presentation._lead_then_capped_body(lead, snapshot.text, url, cap=ctx.policy.per_url_max_chars),
-        http_status=snapshot.http_status,
-        content_type=snapshot.content_type,
-        datawrapper_charts=snapshot.datawrapper_charts,
-        unreadable_embeds=snapshot.unreadable_embeds,
-        status_reason=snapshot.status_reason,
-        chrome_metric_withheld=snapshot.chrome_metric_withheld,
-        precision_rescued=snapshot.precision_rescued,
-        links=snapshot.links,
-        passages_returned=snapshot.passages_returned,
-        passages_grounded=snapshot.passages_grounded,
-        fallback_used=snapshot.fallback_used,
     )
     _capture_wayback_read(
         ctx,
@@ -945,7 +944,9 @@ _URL_CONTEXT_TRIGGER_STATUSES: frozenset[FetchStatus] = frozenset(
 #   bots' forecasts read in as grading evidence. The same bypass `ssrf_blocked` is kept out of the
 #   trigger set to prevent, closed here by reason because the self-reference's status is `blocked`
 #   by contract.
-_URL_CONTEXT_EXCLUDED_REASONS: frozenset[FetchStatusReason] = frozenset({"no_matching_passage", "metaculus_self_ref"})
+_URL_CONTEXT_EXCLUDED_REASONS: frozenset[FetchStatusReason] = frozenset(
+    {"no_matching_passage", "metaculus_self_ref", "image_reader_failed"}
+)
 
 
 def _url_context_rung_applies(direct: FetchResult) -> bool:
@@ -1113,8 +1114,8 @@ async def _url_context_rung(
     Zero successful retrievals DISCARDS the text and reports ``ungrounded``. Gemini answers
     fluently out of parametric memory when every retrieval failed, and this section is captioned
     primary grading evidence, so a fluent unsourced answer here is the Q38195 failure with a
-    forecaster-facing blast radius. That is the same floor ``gemini_search`` and v2's
-    ``read_document`` apply, for the same reason.
+    forecaster-facing blast radius. v2's ``read_document`` applies the same
+    floor, for the same reason.
 
     An answer that opens with ``NOT_ADDRESSED_SENTINEL`` is WITHHELD as ``no_resolving_content``
     / ``not_addressed``. The prompt asks for that opening when the retrieved page does not discuss
@@ -1150,7 +1151,7 @@ async def _url_context_rung(
     except TimeoutError:
         logger.warning("resolution_source url_context read timed out for %s", urlparse(url).netloc)
         return None
-    except Exception as exc:  # noqa: BLE001  # HARNESS-SCAN-EXEMPT-broad-except  # paid-rung soft-fail boundary: a dead reader leaves the direct result, never takes the provider down
+    except (GeminiAPIError, httpx.HTTPError, OSError, RuntimeError) as exc:
         logger.warning(
             "resolution_source url_context read failed for %s: %s: %s",
             urlparse(url).netloc,

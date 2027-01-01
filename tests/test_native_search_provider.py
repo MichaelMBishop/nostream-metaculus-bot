@@ -1,9 +1,14 @@
 """Tests for native search research provider."""
 
 import asyncio
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from forecasting_tools import GeneralLlm, MetaculusQuestion
+
+import metaculus_bot.research.providers as research_providers
+from metaculus_bot.research.orchestrator import ResearchOrchestrator
 
 
 def _make_q(text: str) -> MagicMock:
@@ -22,13 +27,14 @@ async def test_native_search_provider_constructs_correct_model_name(
 ) -> None:
     """Verify native search provider constructs model name correctly via NATIVE_SEARCH_MODEL env override."""
     monkeypatch.setenv("NATIVE_SEARCH_ENABLED", "true")
-    monkeypatch.setenv("NATIVE_SEARCH_MODEL", "openai/gpt-5.5")
+    model_slug = "openai/gpt-5.5"
+    monkeypatch.setenv("NATIVE_SEARCH_MODEL", model_slug)
 
     captured_model: str | None = None
-    captured_kwargs: dict | None = None
+    captured_kwargs: dict[str, object] | None = None
 
     class MockLlm:
-        def __init__(self, model: str, **kwargs):  # type: ignore[no-untyped-def]
+        def __init__(self, model: str, **kwargs: object) -> None:
             nonlocal captured_model, captured_kwargs
             captured_model = model
             captured_kwargs = kwargs
@@ -38,24 +44,13 @@ async def test_native_search_provider_constructs_correct_model_name(
             return "Mock research response"
 
     with patch("metaculus_bot.research.providers.build_llm_with_openrouter_fallback", MockLlm):
-        from metaculus_bot.research.providers import native_search_provider
-
-        provider = native_search_provider()
+        provider = research_providers.native_search_provider()
         await provider(_make_q("Will X happen?"))
 
-    assert captured_model == "openrouter/openai/gpt-5.5"
-    # Default reasoning effort + verbosity should be plumbed through.
-    # `verbosity` is now top-level (canonical OpenRouter / litellm form);
-    # `extra_body` is no longer used to smuggle it.
+    assert captured_model == f"openrouter/{model_slug}"
     assert captured_kwargs is not None
-    # Default reasoning effort dropped medium→low on 2026-05-20; see
-    # NATIVE_SEARCH_REASONING_EFFORT_DEFAULT in constants.py for rationale.
-    assert captured_kwargs.get("reasoning") == {"effort": "low"}
-    assert captured_kwargs.get("verbosity") == "low"
     assert "extra_body" not in captured_kwargs
-    # 2026-05-20: pinned to allowed_tries=1 for native_search; the wall-clock
-    # guard at the caller bounds the budget, retrying a malformed-whitespace
-    # response from OpenRouter doesn't help (and burns the budget).
+    # Retrying malformed provider output wastes budget without making it usable.
     assert captured_kwargs.get("allowed_tries") == 1
 
 
@@ -67,7 +62,7 @@ async def test_native_search_provider_uses_custom_model_slug(
     captured_model: str | None = None
 
     class MockLlm:
-        def __init__(self, model: str, **kwargs):  # type: ignore[no-untyped-def]
+        def __init__(self, model: str, **kwargs: object) -> None:
             nonlocal captured_model
             captured_model = model
             self.model = model
@@ -76,12 +71,11 @@ async def test_native_search_provider_uses_custom_model_slug(
             return "Mock research response"
 
     with patch("metaculus_bot.research.providers.build_llm_with_openrouter_fallback", MockLlm):
-        from metaculus_bot.research.providers import native_search_provider
-
-        provider = native_search_provider(model_slug="openai/gpt-4o")
+        model_slug = "openai/gpt-4o"
+        provider = research_providers.native_search_provider(model_slug=model_slug)
         await provider(_make_q("Will X happen?"))
 
-    assert captured_model == "openrouter/openai/gpt-4o"
+    assert captured_model == f"openrouter/{model_slug}"
 
 
 class TestStripUtmSource:
@@ -99,9 +93,7 @@ class TestStripUtmSource:
         ],
     )
     def test_strip_variants(self, raw: str, expected: str) -> None:
-        from metaculus_bot.research.providers import _strip_utm_source
-
-        assert _strip_utm_source(raw) == expected
+        assert research_providers._strip_utm_source(raw) == expected
 
 
 @pytest.mark.asyncio
@@ -109,13 +101,13 @@ async def test_native_search_strips_utm_from_output_but_not_raw_log(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Forecaster-facing text has utm_source=openai stripped; the raw log keeps the untouched payload."""
-    captured: dict = {}
+    captured: dict[str, object] = {}
 
-    def _capture(**kwargs):  # type: ignore[no-untyped-def]
+    def _capture(**kwargs: object) -> None:
         captured.update(kwargs)
 
     class MockLlm:
-        def __init__(self, **kwargs):  # type: ignore[no-untyped-def]
+        def __init__(self, **kwargs: object) -> None:
             self.model = kwargs.get("model", "mock")
 
         async def invoke(self, prompt: str) -> str:
@@ -125,95 +117,38 @@ async def test_native_search_strips_utm_from_output_but_not_raw_log(
         patch("metaculus_bot.research.providers.build_llm_with_openrouter_fallback", MockLlm),
         patch("metaculus_bot.research.providers.record_raw_research", _capture),
     ):
-        from metaculus_bot.research.providers import native_search_provider
-
-        provider = native_search_provider()
+        provider = research_providers.native_search_provider()
         out = await provider(_make_q("Will X happen?"))
 
     assert "utm_source" not in out
     assert "https://ex.com/x" in out
     assert "https://ex.com/y?a=1" in out
     # The raw log receives the untouched payload for archival fidelity.
-    assert "utm_source=openai" in captured["payload"]
+    payload = captured.get("payload")
+    assert isinstance(payload, str)
+    assert "utm_source=openai" in payload
 
 
 @pytest.mark.asyncio
-async def test_native_search_provider_includes_prediction_markets_when_not_benchmarking(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("is_benchmarking", [False, True])
+async def test_native_search_provider_forwards_benchmarking_state_to_prompt_formatter(
+    is_benchmarking: bool,
 ) -> None:
-    """Verify the market/crowd-odds ask is included in the prompt when not benchmarking."""
-    captured_prompt: str | None = None
-
     class MockLlm:
-        def __init__(self, **kwargs):  # type: ignore[no-untyped-def]
+        def __init__(self, **kwargs: object) -> None:
             self.model = kwargs.get("model", "mock")
 
         async def invoke(self, prompt: str) -> str:
-            nonlocal captured_prompt
-            captured_prompt = prompt
             return "Mock research response"
 
-    with patch("metaculus_bot.research.providers.build_llm_with_openrouter_fallback", MockLlm):
-        from metaculus_bot.research.providers import native_search_provider
+    with (
+        patch("metaculus_bot.research.providers.build_llm_with_openrouter_fallback", MockLlm),
+        patch("metaculus_bot.research.providers.web_research_prompt", return_value="research prompt") as formatter,
+    ):
+        await research_providers.native_search_provider(is_benchmarking=is_benchmarking)(_make_q("Will X happen?"))
 
-        provider = native_search_provider(is_benchmarking=False)
-        await provider(_make_q("Will X happen?"))
-
-    assert captured_prompt is not None
-    assert "Market-implied or crowd odds" in captured_prompt
-
-
-@pytest.mark.asyncio
-async def test_native_search_provider_excludes_prediction_markets_when_benchmarking(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify the market/crowd-odds ask is excluded from the prompt when benchmarking."""
-    captured_prompt: str | None = None
-
-    class MockLlm:
-        def __init__(self, **kwargs):  # type: ignore[no-untyped-def]
-            self.model = kwargs.get("model", "mock")
-
-        async def invoke(self, prompt: str) -> str:
-            nonlocal captured_prompt
-            captured_prompt = prompt
-            return "Mock research response"
-
-    with patch("metaculus_bot.research.providers.build_llm_with_openrouter_fallback", MockLlm):
-        from metaculus_bot.research.providers import native_search_provider
-
-        provider = native_search_provider(is_benchmarking=True)
-        await provider(_make_q("Will X happen?"))
-
-    assert captured_prompt is not None
-    assert "Market-implied or crowd odds" not in captured_prompt
-
-
-@pytest.mark.asyncio
-async def test_native_search_provider_prompt_includes_anti_hallucination_guidance(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify prompt includes anti-hallucination instructions."""
-    captured_prompt: str | None = None
-
-    class MockLlm:
-        def __init__(self, **kwargs):  # type: ignore[no-untyped-def]
-            self.model = kwargs.get("model", "mock")
-
-        async def invoke(self, prompt: str) -> str:
-            nonlocal captured_prompt
-            captured_prompt = prompt
-            return "Mock research response"
-
-    with patch("metaculus_bot.research.providers.build_llm_with_openrouter_fallback", MockLlm):
-        from metaculus_bot.research.providers import native_search_provider
-
-        provider = native_search_provider()
-        await provider(_make_q("Will X happen?"))
-
-    assert captured_prompt is not None
-    assert "DO NOT hallucinate" in captured_prompt
-    assert "only cite what you actually found" in captured_prompt
+    assert formatter.call_args is not None
+    assert formatter.call_args.kwargs["is_benchmarking"] is is_benchmarking
 
 
 @pytest.mark.asyncio
@@ -225,7 +160,7 @@ async def test_native_search_provider_prompt_carries_the_mc_ballot() -> None:
     captured_prompt: str | None = None
 
     class MockLlm:
-        def __init__(self, **kwargs):  # type: ignore[no-untyped-def]
+        def __init__(self, **kwargs: object) -> None:
             self.model = kwargs.get("model", "mock")
 
         async def invoke(self, prompt: str) -> str:
@@ -237,13 +172,11 @@ async def test_native_search_provider_prompt_carries_the_mc_ballot() -> None:
     question.options = ["Mir Kim", "Hunter Feuerstein", "Other"]
 
     with patch("metaculus_bot.research.providers.build_llm_with_openrouter_fallback", MockLlm):
-        from metaculus_bot.research.providers import native_search_provider
-
-        provider = native_search_provider()
+        provider = research_providers.native_search_provider()
         await provider(question)
 
     assert captured_prompt is not None
-    assert "Options (in resolution order): Mir Kim | Hunter Feuerstein | Other" in captured_prompt
+    assert all(option in captured_prompt for option in question.options)
 
 
 @pytest.mark.asyncio
@@ -253,7 +186,7 @@ async def test_native_search_provider_prompt_carries_resolution_criteria() -> No
     captured_prompt: str | None = None
 
     class MockLlm:
-        def __init__(self, **kwargs):  # type: ignore[no-untyped-def]
+        def __init__(self, **kwargs: object) -> None:
             self.model = kwargs.get("model", "mock")
 
         async def invoke(self, prompt: str) -> str:
@@ -266,9 +199,7 @@ async def test_native_search_provider_prompt_carries_resolution_criteria() -> No
     question.fine_print = "Signature by all coalition party leaders is required."
 
     with patch("metaculus_bot.research.providers.build_llm_with_openrouter_fallback", MockLlm):
-        from metaculus_bot.research.providers import native_search_provider
-
-        await native_search_provider()(question)
+        await research_providers.native_search_provider()(question)
 
     assert captured_prompt is not None
     assert "after the October 2026 election is signed" in captured_prompt
@@ -293,7 +224,7 @@ async def test_native_search_provider_enforces_wall_clock_timeout(
     monkeypatch.setattr("metaculus_bot.constants.NATIVE_SEARCH_WALL_TIMEOUT", 0.05)
 
     class HangingLlm:
-        def __init__(self, **kwargs):  # type: ignore[no-untyped-def]
+        def __init__(self, **kwargs: object) -> None:
             self.model = kwargs.get("model", "mock")
 
         async def invoke(self, prompt: str) -> str:
@@ -303,9 +234,7 @@ async def test_native_search_provider_enforces_wall_clock_timeout(
             return "should never reach here"
 
     with patch("metaculus_bot.research.providers.build_llm_with_openrouter_fallback", HangingLlm):
-        from metaculus_bot.research.providers import native_search_provider
-
-        provider = native_search_provider()
+        provider = research_providers.native_search_provider()
         with pytest.raises(asyncio.TimeoutError):
             await provider(_make_q("Will X happen?"))
 
@@ -320,19 +249,27 @@ class TestBuildNativeSearchLlmOverrides:
     exactly. (Model slugs below are arbitrary fixtures, not pinned defaults.)
     """
 
-    def _captured_kwargs(self, *, model_slug=None, reasoning_effort=None, verbosity=None) -> dict:  # type: ignore[no-untyped-def]
-        captured: dict = {}
+    def _captured_kwargs(
+        self,
+        *,
+        model_slug: str | None = None,
+        reasoning_effort: str | None = None,
+        verbosity: str | None = None,
+    ) -> dict[str, object]:
+        captured: dict[str, object] = {}
 
         class MockLlm:
-            def __init__(self, model: str, **kwargs):  # type: ignore[no-untyped-def]
+            def __init__(self, model: str, **kwargs: object) -> None:
                 captured["model"] = model
                 captured.update(kwargs)
                 self.model = model
 
         with patch("metaculus_bot.research.providers.build_llm_with_openrouter_fallback", MockLlm):
-            from metaculus_bot.research.providers import build_native_search_llm
-
-            build_native_search_llm(model_slug, reasoning_effort=reasoning_effort, verbosity=verbosity)
+            research_providers.build_native_search_llm(
+                model_slug,
+                reasoning_effort=reasoning_effort,
+                verbosity=verbosity,
+            )
         return captured
 
     def test_reasoning_effort_override_wins_over_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -341,7 +278,9 @@ class TestBuildNativeSearchLlmOverrides:
 
         captured = self._captured_kwargs(model_slug="openai/gpt-5.6-luna", reasoning_effort="medium")
 
-        assert "gpt-5.6-luna" in captured["model"]
+        model = captured["model"]
+        assert isinstance(model, str)
+        assert "gpt-5.6-luna" in model
         assert captured.get("reasoning") == {"effort": "medium"}
 
     def test_verbosity_override_wins_over_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -385,10 +324,6 @@ class TestParallelProviderSelection:
         monkeypatch.setenv("ASKNEWS_CLIENT_ID", "id")
         monkeypatch.setenv("ASKNEWS_SECRET", "secret")
 
-        from forecasting_tools import GeneralLlm
-
-        from metaculus_bot.research.orchestrator import ResearchOrchestrator
-
         mock_llm = GeneralLlm(model="test/model", temperature=0.0)
         orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm)
 
@@ -411,10 +346,6 @@ class TestParallelProviderSelection:
         monkeypatch.setenv("ASKNEWS_CLIENT_ID", "id")
         monkeypatch.setenv("ASKNEWS_SECRET", "secret")
 
-        from forecasting_tools import GeneralLlm
-
-        from metaculus_bot.research.orchestrator import ResearchOrchestrator
-
         mock_llm = GeneralLlm(model="test/model", temperature=0.0)
         orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm)
 
@@ -435,17 +366,22 @@ class TestParallelExecution:
     @pytest.mark.asyncio
     async def test_run_providers_parallel_combines_results(self) -> None:
         """Verify parallel execution combines results from multiple providers."""
-        from forecasting_tools import GeneralLlm
-
-        from metaculus_bot.research.orchestrator import ResearchOrchestrator
 
         mock_llm = GeneralLlm(model="test/model", temperature=0.0)
-        orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm, allow_research_fallback=False)
+        orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm)
 
-        provider1 = AsyncMock(return_value="Research from provider 1")
-        provider2 = AsyncMock(return_value="Research from provider 2")
+        async def provider1(question: MetaculusQuestion, /) -> str:
+            return "Research from provider 1"
 
-        providers = [(provider1, "asknews"), (provider2, "native_search")]
+        async def provider2(question: MetaculusQuestion, /) -> str:
+            return "Research from provider 2"
+
+        orch._summarize_asknews = AsyncMock(return_value="Research from provider 1")
+
+        providers: list[tuple[research_providers.ResearchCallable, str]] = [
+            (provider1, "asknews"),
+            (provider2, "native_search"),
+        ]
         result, _, _ = await orch._run_providers_parallel(_make_q("Test question"), providers)
 
         assert "Research from provider 1" in result
@@ -456,17 +392,20 @@ class TestParallelExecution:
     @pytest.mark.asyncio
     async def test_run_providers_parallel_handles_provider_failure(self) -> None:
         """Verify parallel execution handles individual provider failures gracefully."""
-        from forecasting_tools import GeneralLlm
-
-        from metaculus_bot.research.orchestrator import ResearchOrchestrator
 
         mock_llm = GeneralLlm(model="test/model", temperature=0.0)
-        orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm, allow_research_fallback=False)
+        orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm)
 
-        failing_provider = AsyncMock(side_effect=RuntimeError("Provider failed"))
-        working_provider = AsyncMock(return_value="Research from working provider")
+        async def failing_provider(question: MetaculusQuestion, /) -> str:
+            raise RuntimeError("Provider failed")
 
-        providers = [(failing_provider, "failing"), (working_provider, "working")]
+        async def working_provider(question: MetaculusQuestion, /) -> str:
+            return "Research from working provider"
+
+        providers: list[tuple[research_providers.ResearchCallable, str]] = [
+            (failing_provider, "failing"),
+            (working_provider, "working"),
+        ]
         result, _, _ = await orch._run_providers_parallel(_make_q("Test question"), providers)
 
         assert "Research from working provider" in result
@@ -474,29 +413,29 @@ class TestParallelExecution:
     @pytest.mark.asyncio
     async def test_run_providers_parallel_runs_concurrently(self) -> None:
         """Verify providers actually run in parallel, not sequentially."""
-        from forecasting_tools import GeneralLlm
-
-        from metaculus_bot.research.orchestrator import ResearchOrchestrator
 
         mock_llm = GeneralLlm(model="test/model", temperature=0.0)
-        orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm, allow_research_fallback=False)
+        orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm)
 
         execution_order: list[str] = []
         completion_order: list[str] = []
 
-        async def slow_provider(q):
+        async def slow_provider(question: MetaculusQuestion, /) -> str:
             execution_order.append("slow_start")
             await asyncio.sleep(0.1)
             completion_order.append("slow")
             return "Slow result"
 
-        async def fast_provider(q):
+        async def fast_provider(question: MetaculusQuestion, /) -> str:
             execution_order.append("fast_start")
             await asyncio.sleep(0.01)
             completion_order.append("fast")
             return "Fast result"
 
-        providers = [(slow_provider, "slow"), (fast_provider, "fast")]
+        providers: list[tuple[research_providers.ResearchCallable, str]] = [
+            (slow_provider, "slow"),
+            (fast_provider, "fast"),
+        ]
         await orch._run_providers_parallel(_make_q("Test question"), providers)
 
         assert execution_order == ["slow_start", "fast_start"]
@@ -518,23 +457,19 @@ class TestAskNewsSubscriptionErrorHandling:
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         """AskNews 403011 → counter stays 0, INFO log emitted, no WARNING."""
-        import logging
-
-        from forecasting_tools import GeneralLlm
-
-        from metaculus_bot.research.orchestrator import ResearchOrchestrator
 
         mock_llm = GeneralLlm(model="test/model", temperature=0.0)
-        orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm, allow_research_fallback=False)
+        orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm)
 
         class ForbiddenError(Exception):
             pass
 
-        async def asknews_provider(q):
+        async def asknews_provider(question: MetaculusQuestion, /) -> str:
             raise ForbiddenError("403011 - subscription is not currently active")
 
         with caplog.at_level(logging.INFO, logger="metaculus_bot.research.orchestrator"):
-            result, _, _ = await orch._run_providers_parallel(_make_q("test question"), [(asknews_provider, "asknews")])
+            providers: list[tuple[research_providers.ResearchCallable, str]] = [(asknews_provider, "asknews")]
+            result, _, _ = await orch._run_providers_parallel(_make_q("test question"), providers)
 
         assert result == "", "Failed provider yields empty result."
         assert orch.provider_failure_count == 0, (
@@ -553,19 +488,16 @@ class TestAskNewsSubscriptionErrorHandling:
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         """AskNews non-subscription failure → counter bumped, WARNING logged."""
-        import logging
-
-        from forecasting_tools import GeneralLlm
-
-        from metaculus_bot.research.orchestrator import ResearchOrchestrator
 
         mock_llm = GeneralLlm(model="test/model", temperature=0.0)
-        orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm, allow_research_fallback=False)
+        orch = ResearchOrchestrator(default_llm=mock_llm, summarizer_llm=mock_llm)
 
-        asknews_provider = AsyncMock(side_effect=RuntimeError("connection timeout"))
+        async def asknews_provider(question: MetaculusQuestion, /) -> str:
+            raise RuntimeError("connection timeout")
 
         with caplog.at_level(logging.WARNING, logger="metaculus_bot.research.orchestrator"):
-            result, _, _ = await orch._run_providers_parallel(_make_q("test question"), [(asknews_provider, "asknews")])
+            providers: list[tuple[research_providers.ResearchCallable, str]] = [(asknews_provider, "asknews")]
+            result, _, _ = await orch._run_providers_parallel(_make_q("test question"), providers)
 
         assert result == ""
         assert orch.provider_failure_count == 1

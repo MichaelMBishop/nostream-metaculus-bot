@@ -40,6 +40,10 @@ class PlainFetchResult:
     navigation_only: bool = False
     local_read_refused: bool = False
     image_leads: tuple[ImageLead, ...] = ()
+    source_text: str | None = None
+    local_file: str | None = None
+    # The archived-copy disclosure, for a read rebuilt from held bytes rather than from ``text``.
+    archive_lead: str = ""
 
 
 class _LinkCollector(HTMLParser):
@@ -87,12 +91,7 @@ _DOCUMENT_NEEDED_MSG = "This URL is a PDF — use read_document(url, ask) to rea
 
 
 def _document_needed_result(current_url: str, content_type: str) -> PlainFetchResult:
-    """The escalate-to-a-document-read outcome, for the three rungs that can reach it.
-
-    ``status="ok"`` with a method the tier map does not carry: nothing has been read yet, so
-    this can never be stamped ``fetched``, but it is not a failure either — the fetch handler
-    reads the method and escalates.
-    """
+    """Signal that fetch should call the document reader before returning an answer."""
     return PlainFetchResult(
         status="ok",
         method=DOCUMENT_NEEDED_METHOD,

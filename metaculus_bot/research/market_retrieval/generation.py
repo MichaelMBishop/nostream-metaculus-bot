@@ -28,7 +28,7 @@ spent its slots on).
 Everything CPU-bound runs in ONE ``asyncio.to_thread`` hop, and that is not hygiene:
 ``publish_hardening.py`` documents how a pinned event loop misattributes forecaster
 soft-deadline drops to the forecasters. Building the settlement-domain index belongs in the
-same hop — it walks the same ~10k events and is not memoized.
+same hop — it walks the current ~15.2k-event catalogue and is not memoized.
 
 The hop only works because the scan itself releases the GIL. As a per-event Python loop the
 full-catalogue fuzzy scan measured ~0.45-0.59s of GIL-HOLDING bytecode (9,762 events x ~17
@@ -50,7 +50,7 @@ from datetime import datetime
 from typing import Any
 
 from metaculus_bot.research.market_retrieval import venues
-from metaculus_bot.research.market_retrieval.http import flatten_results
+from metaculus_bot.research.market_retrieval.http import flatten_results, safe_float
 from metaculus_bot.research.market_retrieval.queries import fuzzy_best, fuzzy_best_many
 from metaculus_bot.research.market_retrieval.ranking import RULES_CHARS
 from metaculus_bot.research.market_retrieval.settlement_join import question_domains, settlement_domain_index
@@ -70,8 +70,8 @@ VENUE_ORDER: tuple[str, ...] = ("kalshi", "polymarket", "manifold", "predictit")
 # away — the same "cannot come back by way of a defaulted argument" logic as the deleted
 # score floors. A venue missing from this dict is unbounded, which is the statement.
 #
-# Kalshi's 100 is what fits in a prompt out of ~9,762 open events, so something has to order
-# them; that is all `fuzzy_best` is for here. The two venue-search widths are ceilings on
+# Kalshi's 100 is what fits in a prompt out of ~15,200 open events (2026-10-17), so something has to
+# order them; that is all `fuzzy_best` is for here. The two venue-search widths are ceilings on
 # the union across queries (each query's own response is capped at the endpoint's `limit`).
 RETRIEVAL_WIDTH: dict[str, int] = {
     "kalshi": 100,
@@ -472,6 +472,10 @@ async def enrich_manifold(
         # because the two consumers want different slices of it: `top_answers` is the ranker's
         # one-line segment (three leaders, no volume) and `children` is the render's sub-rows
         # (every answer, with its own volume).
+        if detail.get("outcomeType") == "BINARY":
+            changes = detail.get("probChanges") or {}
+            row.price_change_1d = safe_float(changes.get("day"))
+            row.price_change_1w = safe_float(changes.get("week"))
         row.top_answers = venues.manifold_top_answers(detail)
         row.children = venues.manifold_answer_children(detail)
 

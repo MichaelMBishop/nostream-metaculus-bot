@@ -7,19 +7,19 @@ repos:
         # behavior (SIM108 rewrites, RUF005 concat) and belong in reviewed edits.
         args: [--fix]
       - id: ruff-format
-  # NOTE: a local `basedpyright` hook is added back once the codebase is
-  # type-clean (Phase 4); enforcing it now would block all commits.
 
-  # The full suite, gated on push rather than commit: ~105s is too much friction
-  # per commit (agents commit often) but is the right price per push, which is
-  # where a red run first becomes a reviewer's problem. Same command CI runs, so
-  # a local pass and a CI pass cannot diverge on invocation. Needs
-  # `pre-commit install --hook-type pre-push` (done by `make precommit_install`).
   - repo: local
     hooks:
+      - id: typecheck
+        name: ty and basedpyright
+        entry: make typecheck
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
       - id: pytest-full-suite
-        name: pytest (full suite, same command as CI)
-        entry: uv run --frozen pytest --cov=metaculus_bot
+        name: pytest (default suite, same command as CI)
+        entry: uv run --frozen pytest -n auto --cov=metaculus_bot
         language: system
         stages: [pre-push]
         pass_filenames: false
@@ -51,6 +51,16 @@ repos:
       - id: require-noreply-email
         name: require a GitHub noreply commit identity
         entry: scripts/hooks/require_noreply_email.sh
+        language: script
+        stages: [pre-commit]
+        pass_filenames: false
+        always_run: true
+
+      # Refuses a commit that adds an API key: exact .env values plus the provider key formats. The same script
+      # guards the private artifacts repo through the core.hooksPath that scripts/artifacts_link.sh sets.
+      - id: no-secrets
+        name: refuse a commit that adds an API key
+        entry: scripts/hooks/no_secrets.py
         language: script
         stages: [pre-commit]
         pass_filenames: false

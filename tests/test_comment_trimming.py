@@ -10,12 +10,13 @@ parser-compatibility check that runs the live parsing.py regexes.
 
 import json
 import math
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
 from forecasting_tools import ReasonedPrediction
 
-from metaculus_bot.comment.markers import STACKED_BASE_REASONING_HEADER
+from metaculus_bot.comment.markers import EXPLANATION_DETAIL_UNKNOWN_MARKER, STACKED_BASE_REASONING_HEADER
 from metaculus_bot.comment.trimming import (
     TRIM_NOTICE,
     TrimConfig,
@@ -29,7 +30,15 @@ from metaculus_bot.constants import (
     RESEARCH_SECTION_CHAR_LIMIT,
     SUMMARY_SECTION_CHAR_LIMIT,
 )
+from metaculus_bot.performance_analysis.parsing import (
+    parse_forecaster_model_map,
+    parse_per_model_forecasts,
+    parse_per_model_numeric_percentiles,
+    parse_per_model_reasoning_text,
+    parse_stacked_marker,
+)
 from metaculus_bot.prompts import SUMMARIZER_SOFT_FAIL_BANNER
+from metaculus_bot.research.provider_diagnostics import PROVIDER_DIAGNOSTICS_HEADER
 from metaculus_bot.stacking import combine_stacker_and_base_reasoning
 
 # ---------------------------------------------------------------------------
@@ -61,6 +70,86 @@ def test_trim_section_noop_when_within_limit() -> None:
     original = "## Report 1 Summary\nshort body"
     trimmed = trim_section(original, "unit-test-noop")
     assert trimmed == original
+
+
+def test_overflow_preserves_optional_research_before_single_newline_diagnostics_boundary() -> None:
+    large_paragraph = "x" * 330
+    recent_evidence = "Recent primary-source update remains available."
+    comment = _build_sectioned_comment(
+        summary_body="*Forecaster 1*: 65%",
+        research_body=(
+            f"{large_paragraph}\n\n{recent_evidence}\n{PROVIDER_DIAGNOSTICS_HEADER}\nlost=summarizer:error(timeout)"
+        ),
+        forecasts_body=(
+            "## R1: Forecaster 1 Reasoning\n"
+            "Model: openrouter/provider/model-1\n\n"
+            + ("A concise rationale. " * 8)
+            + '\n\n```json\n{"probability": 0.65}\n```'
+        ),
+    )
+    assert len(comment) > 800
+
+    trimmed = trim_comment(comment, config=TrimConfig(comment_limit=800))
+
+    assert len(trimmed) <= 800
+    assert recent_evidence in trimmed
+    assert "lost=summarizer:error(timeout)" in trimmed
+
+
+def test_incomplete_fallback_stays_within_limit_when_disclosures_alone_overflow() -> None:
+    # Each diagnostics block runs to the end of its collection, so enough collections make the
+    # disclosures alone exceed the budget even after every other part has been compacted.
+    limit = 2_000
+    diagnostics = f"{PROVIDER_DIAGNOSTICS_HEADER}\n" + "\n".join(
+        f"- provider_{index}: fallback | lost=source_{index}:error(timeout)" for index in range(40)
+    )
+    research_body = f"evidence 1\n\n{diagnostics}" + "".join(
+        f"\n## Report {report} Research\nevidence {report}\n\n{diagnostics}" for report in range(2, 6)
+    )
+    comment = _build_sectioned_comment(
+        summary_body="*Forecaster 1*: 65%",
+        research_body=research_body,
+        forecasts_body=(
+            "## R1: Forecaster 1 Reasoning\n"
+            "Model: openrouter/provider/model-1\n\n"
+            '```json\n{"evidence": "' + ("x" * limit) + '"}\n```'
+        ),
+    )
+
+    trimmed = trim_comment(comment, config=TrimConfig(comment_limit=limit))
+
+    assert len(trimmed) <= limit
+    assert trimmed.startswith("# SUMMARY")
+    assert EXPLANATION_DETAIL_UNKNOWN_MARKER in trimmed
+    assert "<!-- STACKED=true -->" in trimmed
+    assert "<!-- TOOLS_USED=false -->" in trimmed
+
+
+def test_report_heading_inside_research_content_does_not_split_collections() -> None:
+    # The framework renders collection content at heading level 3 or deeper, so only a level-2
+    # "## Report N Research" line opens a collection. A deeper look-alike stays inside report 1,
+    # and report 1's diagnostics block (which runs to the end of its collection) is kept whole.
+    diagnostics = f"{PROVIDER_DIAGNOSTICS_HEADER}\n- asknews: fallback | lost=summarizer:error(timeout)"
+    research_body = (
+        ("optional evidence " * 500)
+        + f"\n\n{diagnostics}\n\n### Report 2 Research\nLook-alike heading kept with the diagnostics. "
+        + ("diagnostic detail " * 500)
+    )
+    comment = _build_sectioned_comment(
+        summary_body="*Forecaster 1*: 65%",
+        research_body=research_body,
+        forecasts_body=(
+            "## R1: Forecaster 1 Reasoning\n"
+            "Model: openrouter/provider/model-1\n\n"
+            'A concise rationale.\n\n```json\n{"probability": 0.65}\n```'
+        ),
+    )
+
+    trimmed = trim_comment(comment, config=TrimConfig(comment_limit=len(comment) - 3_000))
+
+    assert "lost=summarizer:error(timeout)" in trimmed
+    assert "Look-alike heading kept with the diagnostics." in trimmed
+    assert "Model: openrouter/provider/model-1" in trimmed
 
 
 # ---------------------------------------------------------------------------
@@ -299,6 +388,65 @@ def _build_sectioned_comment(
     )
 
 
+def _build_sectioned_comment_with_length(length: int) -> str:
+    forecasts_body = (
+        "## R1: Forecaster 1 Reasoning\n"
+        "Model: openrouter/provider/model-1\n\n"
+        "A concise rationale.\n\n"
+        '```json\n{"probability": 0.65}\n```'
+    )
+    base = _build_sectioned_comment(
+        summary_body="*Forecaster 1*: 65%",
+        research_body="",
+        forecasts_body=forecasts_body,
+    )
+    research_characters = length - len(base)
+    assert research_characters >= 0
+    if research_characters:
+        paragraph_count = math.ceil((research_characters + 2) / 502)
+        content_characters = research_characters - 2 * (paragraph_count - 1)
+        paragraph_size, extra_characters = divmod(content_characters, paragraph_count)
+        research_body = "\n\n".join(
+            "R" * (paragraph_size + (index < extra_characters)) for index in range(paragraph_count)
+        )
+    else:
+        research_body = ""
+    comment = _build_sectioned_comment(
+        summary_body="*Forecaster 1*: 65%",
+        research_body=research_body,
+        forecasts_body=forecasts_body,
+    )
+    assert len(comment) == length
+    return comment
+
+
+@pytest.mark.parametrize(
+    ("source_length", "should_trim"),
+    [
+        (COMMENT_CHAR_LIMIT - 1, False),
+        (COMMENT_CHAR_LIMIT, False),
+        (COMMENT_CHAR_LIMIT + 1, True),
+        (150_000, True),
+        (150_001, True),
+    ],
+)
+def test_complete_comment_budget_boundary_preserves_rationale(source_length: int, should_trim: bool) -> None:
+    comment = _build_sectioned_comment_with_length(source_length)
+
+    trimmed = trim_comment(comment)
+
+    assert len(trimmed) <= COMMENT_CHAR_LIMIT
+    if not should_trim:
+        assert trimmed == comment
+    else:
+        assert trimmed != comment
+        assert TRIM_NOTICE in trimmed
+    assert "*Forecaster 1*: 65%" in trimmed
+    assert "Model: openrouter/provider/model-1" in trimmed
+    assert '{"probability": 0.65}' in trimmed
+    assert "<!-- STACKED=true -->" in trimmed
+
+
 class TestSummarizerDisclosuresSurviveTrimming:
     """Both halves of the summarizer-degradation disclosure must reach the reader.
 
@@ -516,7 +664,6 @@ class TestParserCompatibility:
         )
 
     def test_parse_per_model_forecasts_survives_trim(self) -> None:
-        from metaculus_bot.performance_analysis.parsing import parse_per_model_forecasts
 
         comment = self._comment()
         assert len(comment) > COMMENT_CHAR_LIMIT
@@ -533,7 +680,6 @@ class TestParserCompatibility:
         )
 
     def test_parse_stacked_marker_survives_trim(self) -> None:
-        from metaculus_bot.performance_analysis.parsing import parse_stacked_marker
 
         for flag in (True, False):
             comment = self._comment(stacked=flag)
@@ -549,7 +695,6 @@ class TestParserCompatibility:
         # attribution silently would be a regression; missing some
         # rationales entirely is acceptable and already handled by
         # anonymized fallback in the parser.
-        from metaculus_bot.performance_analysis.parsing import parse_forecaster_model_map
 
         comment = self._comment()
         trimmed = trim_comment(comment)
@@ -583,8 +728,6 @@ class TestAgainstRealHistoricalData:
 
     def _load_real_comments(self) -> list[str]:
         """Return only the string comment_text values from the Q2 dataset."""
-        import json
-        from pathlib import Path
 
         path = Path(__file__).parent.parent / "scratch" / "analysis_2026-04" / "performance_data.json"
         if not path.exists():
@@ -606,11 +749,6 @@ class TestAgainstRealHistoricalData:
         parser output on the re-trimmed version should not REGRESS vs. the
         stored version.
         """
-        from metaculus_bot.performance_analysis.parsing import (
-            parse_forecaster_model_map,
-            parse_per_model_forecasts,
-            parse_stacked_marker,
-        )
 
         comments = self._load_real_comments()
         assert comments, "precondition: some real comments must exist"
@@ -630,10 +768,6 @@ class TestAgainstRealHistoricalData:
     def test_inflated_real_comment_still_parses_after_trim(self) -> None:
         """Take a real comment, inflate it past the limit, and confirm the
         trim preserves everything the parsers need."""
-        from metaculus_bot.performance_analysis.parsing import (
-            parse_per_model_forecasts,
-            parse_stacked_marker,
-        )
 
         comments = self._load_real_comments()
 
@@ -688,10 +822,6 @@ class TestAgainstRealHistoricalData:
         forecasts and STACKED marker that residual analysis depends on. This is
         the closest thing to a production replay without spending API credits.
         """
-        from metaculus_bot.performance_analysis.parsing import (
-            parse_per_model_forecasts,
-            parse_stacked_marker,
-        )
 
         comments = self._load_real_comments()
         assert comments, "precondition: some real comments must exist"
@@ -746,9 +876,6 @@ class TestAgainstCheckedInMiniComments:
     """
 
     def _load_mini_comments(self) -> list[str]:
-        from pathlib import (
-            Path,  # HARNESS-SCAN-EXEMPT-function-level-import  # matches this file's local style
-        )
 
         path = Path(__file__).parent / "data" / "performance_comments_mini.jsonl"
         with path.open() as f:
@@ -756,10 +883,6 @@ class TestAgainstCheckedInMiniComments:
         return [rec["comment_text"] for rec in records if isinstance(rec.get("comment_text"), str)]
 
     def test_inflated_mini_comments_hold_invariant_and_parse(self) -> None:
-        from metaculus_bot.performance_analysis.parsing import (
-            parse_per_model_forecasts,
-            parse_stacked_marker,
-        )
 
         comments = self._load_mini_comments()
         assert comments, "precondition: checked-in miniature must contain comments"
@@ -862,11 +985,6 @@ class TestRationaleBlockAwareTrim:
     """An over-budget FORECASTS section keeps every block's Model: line + JSON block."""
 
     def test_all_six_model_lines_and_blocks_survive(self) -> None:
-        from metaculus_bot.performance_analysis.parsing import (
-            parse_forecaster_model_map,
-            parse_per_model_numeric_percentiles,
-            parse_per_model_reasoning_text,
-        )
 
         rationales = _rationales_section(prose_tokens=1500)  # ~145k, well over budget
         assert len(rationales) > FORECASTS_SECTION_CHAR_LIMIT
@@ -902,7 +1020,7 @@ class TestRationaleBlockAwareTrim:
 # parsing._split_stacker_combined_body re-attributed that trailing model's
 # forecast values to the last surviving base model — silent misattribution in
 # residual analysis. Stacking is prod-disabled today, but the trim runs in
-# backtests/ablation and is armed for any stacking re-enable, so it must keep
+# backtests and is armed for any stacking re-enable, so it must keep
 # each base model paired with its own line and forecast block.
 # ---------------------------------------------------------------------------
 
@@ -945,10 +1063,6 @@ class TestStackerCombinedBlockTrim:
         return [(10.0, base), (50.0, base + 10.0), (90.0, base + 20.0)]
 
     def test_each_base_model_keeps_own_line_and_block_after_trim(self) -> None:
-        from metaculus_bot.performance_analysis.parsing import (
-            parse_per_model_numeric_percentiles,
-            parse_per_model_reasoning_text,
-        )
 
         # ~130k across 4 sub-blocks — large enough that the pre-fix single-body
         # trim would cut off a later base model's Model: line and orphan its
@@ -994,11 +1108,6 @@ class TestFullCommentPreservesAttribution:
     """End-to-end: a >150k raw comment trims to under the ceiling with attribution intact."""
 
     def test_within_budgets_and_fully_parseable(self) -> None:
-        from metaculus_bot.performance_analysis.parsing import (
-            parse_forecaster_model_map,
-            parse_per_model_forecasts,
-            parse_per_model_numeric_percentiles,
-        )
 
         bullets = "\n".join(f"*Forecaster {i} ({m})*: Median: {100 + i}" for i, m in _RATIONALE_MODELS)
         raw_summary = f"## Report 1 Summary\n### Forecasts\n{bullets}\n\n### Research Summary\n_stub_"

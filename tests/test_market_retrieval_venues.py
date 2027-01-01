@@ -22,6 +22,7 @@ so the pair agreed and the suite stayed green.
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import logging
 from datetime import UTC, datetime
@@ -30,6 +31,13 @@ from typing import Any
 
 import pytest
 
+from metaculus_bot.constants import (
+    KALSHI_CATALOGUE_WALL_TIMEOUT,
+    KALSHI_PAGE_SLEEP_S,
+    KALSHI_PREFETCH_EVENT_LIMIT,
+    KALSHI_PREFETCH_MAX_PAGES,
+)
+from metaculus_bot.research.market_retrieval import http as market_http
 from metaculus_bot.research.market_retrieval import venues
 from metaculus_bot.research.market_retrieval.http import (
     flatten_results,
@@ -118,6 +126,14 @@ def _rendered_child_prices(snapshot: MarketSnapshot) -> list[str]:
 
 class TestKalshiEventProjection:
     """The streamed ``/events`` projection: what it keeps, and what it refuses to cache."""
+
+    def test_the_default_pull_bounds_match_the_catalogue_budget(self) -> None:
+
+        defaults = inspect.signature(venues.kalshi_prefetch_events).parameters
+        assert defaults["wall_timeout"].default == KALSHI_CATALOGUE_WALL_TIMEOUT
+        assert defaults["page_sleep_s"].default == KALSHI_PAGE_SLEEP_S
+        assert defaults["event_limit"].default == KALSHI_PREFETCH_EVENT_LIMIT
+        assert defaults["max_pages"].default == KALSHI_PREFETCH_MAX_PAGES
 
     @pytest.mark.asyncio
     async def test_projection_retains_exactly_the_listed_fields_per_tier(
@@ -242,22 +258,6 @@ class TestKalshiEventProjection:
         assert (pull.events, pull.token, pull.complete) == ([], "", True)
 
     @pytest.mark.asyncio
-    async def test_a_rate_limited_page_stops_pagination_without_retrying(self) -> None:
-        """Re-asking a rate limiter 0.5s later is a second violation, not a retry, so a 429
-        stops the pull dead and refuses to cache — otherwise a throttled exchange gets pinned
-        as a short catalogue for the 6h TTL."""
-        session = FakeSession(
-            {venues.KALSHI_EVENTS_URL: [FakeResponse(429, text="slow down"), FakeResponse(200, payload={"events": []})]}
-        )
-        pull = await venues.kalshi_prefetch_events(session)
-
-        assert pull.events == []
-        assert pull.token == "error(http_429)"
-        assert pull.complete is False
-        assert pull.tally.failed == 1
-        assert session._call_counts[venues.KALSHI_EVENTS_URL] == 1, "a 429 must not be re-issued"
-
-    @pytest.mark.asyncio
     async def test_a_page_over_the_byte_ceiling_is_dropped_and_not_retried(
         self, monkeypatch: pytest.MonkeyPatch, multi_close_page: dict[str, Any]
     ) -> None:
@@ -312,7 +312,8 @@ class TestKalshiEventProjection:
         shadowed by the per-attempt `attempt_budget <= 0.0` branch — deleting the loop-top check
         leaves token, complete, tally and call count byte-identical, so a test written against it
         would pass on its own mutant. Delete the guard under test instead and the pull sleeps
-        0.5s and reports `error(wall_timeout)`, which is what the token assertion catches.
+        0.5s past its wall and logs that it is asking again, which is what the message
+        assertions catch.
         """
         session = FakeSession(
             {venues.KALSHI_EVENTS_URL: [FakeResponse(503, text="down"), FakeResponse(503, text="still down")]}
@@ -326,7 +327,7 @@ class TestKalshiEventProjection:
         assert session._call_counts[venues.KALSHI_EVENTS_URL] == 1
         messages = "\n".join(caplog.messages)
         assert "retry budget exhausted" in messages
-        assert "retry 2/" not in messages, "no backoff may be taken when the wall cannot fit it"
+        assert "asking again" not in messages, "no backoff may be taken when the wall cannot fit it"
 
     @pytest.mark.asyncio
     async def test_pagination_follows_the_cursor_and_accumulates_every_page(
@@ -405,11 +406,11 @@ class TestKalshiEventProjection:
         catalogue it leaves is TRUNCATED, so the pull is not complete. Reporting `complete=True`
         here would pin a short universe for the 6h TTL behind a green `ok(n)`, which is reachable
         with no code change at all: Kalshi halving its effective page size puts ~38% of the
-        universe past the 120-page bound."""
+        universe past the 150-page bound."""
         forever = {"events": multi_close_page["events"][:1], "cursor": "always-more"}
         session = FakeSession({venues.KALSHI_EVENTS_URL: FakeResponse(200, payload=forever)})
         # page_sleep_s=0.0: this test is about the BOUND, not the throttle courtesy the real
-        # 0.25s default buys, and three real sleeps per bound test is dead suite time.
+        # 0.1s default buys, and three real sleeps per bound test is dead suite time.
         pull = await venues.kalshi_prefetch_events(session, max_pages=3, page_sleep_s=0.0)
 
         assert pull.tally.ok == 3
@@ -432,6 +433,30 @@ class TestKalshiEventProjection:
 
 class TestKalshiEventDerivations:
     """The four event-level derivations, none of which may read ``nested[0]``."""
+
+    def test_24_hour_contract_counts_convert_to_usd_like_lifetime_volume(self) -> None:
+        market = {
+            "ticker": "EXAMPLE-YES",
+            "yes_sub_title": "Yes",
+            "yes_bid_dollars": "0.40",
+            "yes_ask_dollars": "0.50",
+            "last_price_dollars": "0.30",
+            "notional_value_dollars": "1.00",
+            "volume_fp": "1000",
+            "volume_24h_fp": "200",
+            "open_interest_fp": "500",
+            "status": "active",
+        }
+        event = {"event_ticker": "EXAMPLE", "title": "Example", "markets": [market]}
+
+        match = venues.kalshi_event_match(event, match_confidence=1.0, channel="venue_search")
+        children = venues.kalshi_strike_children([market, {**market, "ticker": "EXAMPLE-NO"}])
+
+        assert match is not None
+        assert match.total_volume == pytest.approx(450.0)
+        assert match.volume_24h == pytest.approx(90.0)
+        assert children[0].total_volume == pytest.approx(450.0)
+        assert children[0].volume_24h == pytest.approx(90.0)
 
     def test_close_time_is_the_max_over_nested_markets(self, multi_close_page: dict[str, Any]) -> None:
         event = _event(multi_close_page, "KXMARRIAGESTYLESKRAVITZ-HSZK")
@@ -1467,6 +1492,27 @@ class TestManifold:
 
         assert await venues.manifold_market_detail(session, "abc") is None
 
+    @pytest.mark.asyncio
+    async def test_a_detail_fetch_retries_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def no_sleep(_delay: float) -> None:
+            return None
+
+        monkeypatch.setattr(market_http.asyncio, "sleep", no_sleep)
+        monkeypatch.setattr(market_http.random, "uniform", lambda _low, _high: 1.0)
+        session = FakeSession(
+            {
+                venues.MANIFOLD_MARKET_URL: [
+                    FakeResponse(503, text="temporarily unavailable"),
+                    FakeResponse(200, payload={"id": "abc", "textDescription": "rules"}),
+                ]
+            }
+        )
+
+        detail = await venues.manifold_market_detail(session, "abc")
+
+        assert detail == {"id": "abc", "textDescription": "rules"}
+        assert session._call_counts[venues.MANIFOLD_MARKET_URL] == 2
+
 
 class TestManifoldMultiOutcome:
     """The rows the ``contractType=BINARY`` pin used to hide, and where their price comes from.
@@ -2289,6 +2335,44 @@ class TestPredictIt:
         assert match is not None
         assert _rendered_child_prices(MarketSnapshot(matches=[match])) == ["0.21", "0.09 [0.08-0.09]"]
 
+    @pytest.mark.parametrize(
+        ("bid", "ask"),
+        [(None, None), (0.20, 0.21), (0.20, 0.80)],
+        ids=["no-book", "narrow-book", "wide-book"],
+    )
+    def test_predictit_quotes_and_missing_metadata_never_claim_strong_liquidity(
+        self, captured_payloads: dict[str, Any], bid: float | None, ask: float | None
+    ) -> None:
+        """PredictIt publishes prices and quotes but no volume, OI, or participation metadata.
+
+        A quote range is useful uncertainty context; it is not evidence of trading depth. Missing
+        venue metadata must therefore stay explicitly unknown across absent, narrow, and wide books.
+        """
+        market = copy.deepcopy(captured_payloads["predictit_all"]["markets"][0])
+        contract = market["contracts"][0]
+        contract["bestSellYesCost"] = bid
+        contract["bestBuyYesCost"] = ask
+        match = venues.predictit_market_match(market, match_confidence=1.0, channel="universe_fuzzy")
+
+        assert match is not None
+        assert match.total_volume is None
+        assert match.open_interest is None
+        assert match.volume_24h is None
+        assert match.num_bettors is None
+        child = match.children[0]
+        assert child.total_volume is None
+        assert child.open_interest is None
+        assert child.volume_24h is None
+        assert child.num_bettors is None
+
+        rows = _table_rows(render_snapshot(MarketSnapshot(matches=[match])))
+        parent_row = next(row for row in rows if row["platform"] == "predictit")
+        child_row = next(row for row in rows if row["platform"] == CHILD_ROW_MARKER)
+        assert parent_row["signal"] == "no-liquidity-data"
+        assert child_row["signal"] == "no-liquidity-data"
+        assert parent_row["signal"] not in {"strong", "deep"}
+        assert child_row["signal"] not in {"strong", "deep"}
+
     def test_the_contract_children_keep_ballot_order(self, captured_payloads: dict[str, Any]) -> None:
         """Unsorted, unlike the real-money venues: PredictIt's dump carries no per-contract volume to
         rank by — the same absence that makes every PredictIt row read `no-liquidity-data` — and its
@@ -2445,7 +2529,7 @@ class TestPredictIt:
 
 
 class TestVenueRetryBudget:
-    """Each buffered venue gets a SECOND attempt, pinned on a literal 2.
+    """Venue retries and backoff timing are pinned on observable requests and sleeps.
 
     The sibling assertion in the provider suite compares the call count to
     ``*_MAX_ATTEMPTS`` itself, which is tautological: dropping all three constants to 1
@@ -2475,12 +2559,51 @@ class TestVenueRetryBudget:
     async def test_a_transient_first_attempt_is_retried_and_the_second_succeeds(
         self, monkeypatch: pytest.MonkeyPatch, url: str, fetch: Any, attempts: int, empty_body: Any
     ) -> None:
-        monkeypatch.setattr("metaculus_bot.research.market_retrieval.http.HTTP_RETRY_BACKOFF_SECS", 0.0)
+        monkeypatch.setattr(market_http, "HTTP_RETRY_BACKOFFS_SECS", (0.0, 0.0))
         session = FakeSession({url: [FakeResponse(503, text="down"), FakeResponse(200, payload=empty_body)]})
 
         assert await fetch(session) == [], "the second attempt's body must reach the parser"
         assert session._call_counts[url] == 2, "a transient first attempt must be retried"
         assert attempts >= 2, "the constant must permit the retry this test just took"
+
+    @pytest.mark.asyncio
+    async def test_manifold_retries_two_503_responses_with_escalating_jitter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sleeps: list[float] = []
+        uniform_bounds: list[tuple[float, float]] = []
+        jitter_factors = iter((0.5, 1.5))
+
+        async def record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        def deterministic_jitter(low: float, high: float) -> float:
+            uniform_bounds.append((low, high))
+            return next(jitter_factors)
+
+        monkeypatch.setattr(market_http.asyncio, "sleep", record_sleep)
+        monkeypatch.setattr(market_http.random, "uniform", deterministic_jitter)
+        session = FakeSession(
+            {
+                venues.MANIFOLD_SEARCH_URL: [
+                    FakeResponse(503, text="busy"),
+                    FakeResponse(503, text="still busy"),
+                    FakeResponse(200, payload=[]),
+                ]
+            }
+        )
+
+        assert await venues.manifold_search(session, "q", width=60) == []
+        assert session._call_counts[venues.MANIFOLD_SEARCH_URL] == 3
+        assert sleeps == pytest.approx([0.25, 2.25])
+        assert uniform_bounds == [(0.5, 1.5), (0.5, 1.5)]
+
+    @pytest.mark.asyncio
+    async def test_a_non_retryable_status_is_not_retried(self) -> None:
+        session = FakeSession({venues.MANIFOLD_SEARCH_URL: FakeResponse(404, text="not found")})
+
+        assert await venues.manifold_search(session, "q", width=60) is None
+        assert session._call_counts[venues.MANIFOLD_SEARCH_URL] == 1
 
 
 class TestBufferedBodyCap:

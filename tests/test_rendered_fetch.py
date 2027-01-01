@@ -34,6 +34,7 @@ from metaculus_bot.research.derived_api import DerivedEndpoint, derived_api_lead
 from metaculus_bot.research.fetch_ladder import guard, rungs
 from metaculus_bot.research.fetch_ladder.context import LadderContext
 from metaculus_bot.research.fetch_ladder.policy import GAP_FILL_FETCH_POLICY
+from metaculus_bot.research.http_fetch import BROWSER_HEADERS
 from metaculus_bot.research.rendered_fetch import HarvestedJson, RenderedPage
 from metaculus_bot.research.resolution_fetch_result import FetchResult
 from scripts.telemetry.markers import MARKER_SPECS
@@ -494,12 +495,14 @@ class TestTheBrowserTransportSecurityAndCapacity:
             def __init__(self, *, raise_on_action: bool = False) -> None:
                 self.aborted: str | None = None
                 self.continued = False
+                self.headers: dict[str, str] | None = None
                 self._raise = raise_on_action
 
-            async def continue_(self) -> None:
+            async def continue_(self, *, headers: dict[str, str] | None = None) -> None:
                 if self._raise:
                     raise _RacingClosedError("Route.continue: Target page, context or browser has been closed")
                 self.continued = True
+                self.headers = headers
 
             async def abort(self, code: str | None = None) -> None:
                 if self._raise:
@@ -527,6 +530,12 @@ class TestTheBrowserTransportSecurityAndCapacity:
         await route_guard(allowed, SimpleNamespace(url="https://dashboard.example.com/subresource"))
         assert allowed.continued is True
         assert allowed.aborted is None
+
+        wikimedia = FakeRoute()
+        await route_guard(wikimedia, SimpleNamespace(url="https://en.wikipedia.org/wiki/example"))
+        assert wikimedia.continued is True
+        assert wikimedia.headers is not None
+        assert wikimedia.headers["User-Agent"] != BROWSER_HEADERS["User-Agent"]
 
         await route_guard(FakeRoute(raise_on_action=True), SimpleNamespace(url="https://dashboard.example.com/late"))
         await route_guard(FakeRoute(raise_on_action=True), SimpleNamespace(url="http://evil.internal/late"))
@@ -618,7 +627,8 @@ class TestTheBrowserTransportSecurityAndCapacity:
             def __init__(self, url: str) -> None:
                 self.request = SimpleNamespace(url=url)
 
-            async def continue_(self) -> None:
+            async def continue_(self, *, headers: dict[str, str] | None = None) -> None:
+                del headers
                 continued.append(self.request.url)
 
             async def abort(self, error_code: str) -> None:
@@ -1883,12 +1893,9 @@ class TestTheDomReadIsBounded:
 
 
 class TestTheFailureBoundary:
-    """Every failure out of the browser used to go through one once-per-process warn latch, so a
-    bug in the render path logged one line per RUN and then went silent (a test-containment agent
-    hit exactly that on 2026-09-03). The boundary still swallows — a raise here propagates out of
-    the Tier-1 ``gather`` and cancels the question's other pages — but it now tells the kinds
-    apart: a timeout raises for the caller to record, Playwright's own errors keep the latch, and
-    anything else logs a full traceback every time it happens.
+    """Playwright errors, timeouts, and known driver launch failures decline the rendered rung so one
+    broken page cannot cancel its siblings. Other exceptions propagate so a module bug stays
+    visible.
     """
 
     async def _render_twice(self, monkeypatch: pytest.MonkeyPatch, caplog, error: BaseException) -> None:
@@ -1908,12 +1915,19 @@ class TestTheFailureBoundary:
         assert len(unavailable) == 1
         assert unavailable[0].levelno == logging.WARNING
 
-    async def test_an_unexpected_error_declines_with_a_traceback_every_time_and_never_latches(
-        self, monkeypatch, caplog
+    @pytest.mark.parametrize("error_type", [OSError, RuntimeError])
+    async def test_a_driver_launch_error_declines_with_a_traceback_every_time_and_never_latches(
+        self, monkeypatch, caplog, error_type: type[Exception]
     ):
-        await self._render_twice(monkeypatch, caplog, RuntimeError("a bug in the render path"))
+        await self._render_twice(monkeypatch, caplog, error_type("browser launch failed"))
         assert rendered_fetch._PLAYWRIGHT_WARNED is False
         errors = [record for record in caplog.records if record.levelno == logging.ERROR]
         assert len(errors) == 2
-        assert all(record.exc_info is not None and record.exc_info[0] is RuntimeError for record in errors)
+        assert all(record.exc_info is not None and record.exc_info[0] is error_type for record in errors)
         assert not [record for record in caplog.records if "rung unavailable" in record.getMessage()]
+
+    async def test_an_unexpected_programming_error_propagates(self, monkeypatch):
+        install_fake_playwright(monkeypatch, FakePage([]), faults=Faults(new_context_error=ValueError("bad state")))
+
+        with pytest.raises(ValueError, match=r".*"):
+            await rendered_fetch.render_page(_PAGE_URL, memo_scope=_TIER1_SCOPE, host_gate=asyncio.Semaphore(1))

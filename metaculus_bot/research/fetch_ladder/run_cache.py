@@ -3,24 +3,31 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from itertools import count
 from time import monotonic
 from typing import Protocol
 
 from metaculus_bot.constants import LOCAL_SOURCE_CACHE_MAX_BYTES
-from metaculus_bot.research import document_cache, document_text, resolution_presentation
-from metaculus_bot.research.fetch_ladder.digest import DigestPassages, bm25_digest
+from metaculus_bot.research import document_text, resolution_presentation
+from metaculus_bot.research.fetch_ladder.digest import DigestFn, DigestPassages, bm25_digest
 from metaculus_bot.research.fetch_ladder.policy import LadderPolicy
 from metaculus_bot.research.fetch_ladder.throttle import matched_throttle_phrase
 from metaculus_bot.research.fetch_ladder.verdict import HtmlVerdict, PageExtraction
 from metaculus_bot.research.http_fetch import DatawrapperChartRef, pdf_parse_semaphore
+from metaculus_bot.research.image_assets import ImageReadError, normalize_image
 from metaculus_bot.research.image_leads import ImageLead
+from metaculus_bot.research.page_digest import digest_image
 from metaculus_bot.research.resolution_body_text import _truncate_with_marker
 from metaculus_bot.research.resolution_fetch_result import FetchResult, FetchRoute
 from metaculus_bot.research.source_documents import ParsedSource
+from metaculus_bot.research.source_evidence import SourceExcerpt
 from metaculus_bot.research.source_presentation import (
     digest_source,
     select_source_sections,
@@ -30,6 +37,56 @@ from metaculus_bot.research.source_presentation import (
 from metaculus_bot.research.wayback import WaybackSnapshot, snapshot_age_days, wayback_lead
 
 _MAX_ENTRIES = 50
+_MAX_DIGEST_ENTRIES = _MAX_ENTRIES
+_TRANSIENT_DIGEST_OUTCOMES = frozenset({"api_error", "timeout", "empty_completion", "insufficient_budget"})
+# Strong references prevent key collisions when Python reuses object IDs.
+_DigestCacheKey = tuple[asyncio.AbstractEventLoop, str, str, str, DigestFn]
+
+
+async def memoized_digest(
+    url: str,
+    text: str,
+    query: str,
+    digest: DigestFn,
+    *,
+    budget_seconds: float,
+) -> DigestPassages:
+    """Share one digest for the same source, text, query, and digest function in this run."""
+    key = (asyncio.get_running_loop(), url, hashlib.sha256(text.encode("utf-8")).hexdigest(), query, digest)
+    store = _STORE.get()
+    cached = store.digests.get(key)
+    if cached is not None:
+        store.digests.move_to_end(key)
+        return cached
+    task = store.tasks.get(key)
+    if task is None:
+        task = asyncio.create_task(digest(text, query, budget_seconds=budget_seconds))
+        store.tasks[key] = task
+        task.add_done_callback(lambda completed: _finish_memoized_digest(key, completed))
+    store.waiters[key] = store.waiters.get(key, 0) + 1
+    try:
+        return await asyncio.shield(task)
+    finally:
+        store.waiters[key] -= 1
+        if not store.waiters[key]:
+            store.waiters.pop(key)
+            if not task.done():
+                task.cancel()
+
+
+def _finish_memoized_digest(key: _DigestCacheKey, task: asyncio.Task[DigestPassages]) -> None:
+    store = _STORE.get()
+    # `clear()` may have dropped this task, or replaced it under the same key, before it finished.
+    if store.tasks.get(key) is not task:
+        return
+    store.tasks.pop(key)
+    if task.cancelled() or task.exception() is not None:
+        return
+    result = task.result()
+    if result.outcome not in _TRANSIENT_DIGEST_OUTCOMES:
+        store.digests[key] = result
+        while len(store.digests) > _MAX_DIGEST_ENTRIES:
+            store.digests.popitem(last=False)
 
 
 def _html_body_text(extraction: PageExtraction, chart_block: str) -> str:
@@ -72,9 +129,14 @@ class HtmlRead:
     links: tuple[str, ...]
     routing_body: bytes
     image_leads: tuple[ImageLead, ...] = ()
+    body: bytes = b""
+
+    @property
+    def retained_bytes(self) -> int:
+        return len(self.body)
 
     def _prepare(self, policy: LadderPolicy, *, route: FetchRoute) -> tuple[HtmlVerdict, bool] | FetchResult | None:
-        if policy.verdict.body_route(self.content_type or "", self.routing_body) != "html":
+        if policy.verdict.body_route(self.content_type or "", self.routing_body, self.url) != "html":
             return None
         candidate = _html_body_text(self.extraction, self.chart_block)
         phrase = matched_throttle_phrase(candidate)
@@ -108,14 +170,24 @@ class HtmlRead:
         text: str,
         passages: DigestPassages | None = None,
     ) -> FetchResult:
+        evidence_passages: list[SourceExcerpt] = []
         if passages is None:
             passages_returned = None
             passages_grounded = None
             fallback_used = None
+            digest_outcome = None
+            digest_scope = None
         else:
             passages_returned = passages.passages_returned
             passages_grounded = passages.passages_grounded
             fallback_used = passages.fallback_used
+            digest_outcome = passages.outcome
+            digest_scope = passages.scope
+            evidence_passages = [
+                replace(excerpt, source_url=excerpt.source_url or self.url)
+                for excerpt in passages.evidence_passages
+                if excerpt.text and excerpt.text in text
+            ]
         if read.status == "success" and not text.strip():
             raise RuntimeError(f"successful HTML verdict rendered blank text for {self.url}")
         return FetchResult(
@@ -135,6 +207,9 @@ class HtmlRead:
             passages_returned=passages_returned,
             passages_grounded=passages_grounded,
             fallback_used=fallback_used,
+            digest_outcome=digest_outcome,
+            digest_scope=digest_scope,
+            evidence_passages=evidence_passages,
             image_leads=self.image_leads if policy.collect_links else (),
         )
 
@@ -187,19 +262,38 @@ class HtmlRead:
         if len(read.published_text.strip()) <= policy.per_url_max_chars:
             return ordinary
         digest_budget = budget_seconds - (monotonic() - started)
-        if digest_budget <= 0.0:
-            return ordinary
         digest = policy.digest or bm25_digest
-        passages = await digest(
-            read.published_text,
-            query,
-            budget_seconds=digest_budget,
-        )
+        if digest_budget <= 0.0 and policy.digest is not None:
+            passages = await bm25_digest(read.published_text, query, budget_seconds=0.0)
+            passages = replace(passages, outcome="insufficient_budget", fallback_used=True)
+        else:
+            passages = await memoized_digest(self.url, read.published_text, query, digest, budget_seconds=digest_budget)
+
         if not passages.passages:
-            return ordinary
+            outcome = passages.outcome
+            if outcome == "valid_empty" or outcome == "empty_page":
+                read = replace(
+                    read, status="no_resolving_content", status_reason="no_matching_passage", published_text=""
+                )
+            else:
+                read = replace(read, status="error", status_reason=None, published_text="")
+            return self._result(
+                policy,
+                read=read,
+                escalate=escalate,
+                route=route,
+                text="",
+                passages=passages,
+            )
+
         rendered = await asyncio.to_thread(
             document_text.render_flat_passages, passages.passages, query=query, max_chars=None
         )
+        if any(excerpt.retrieval_method == "bm25_candidate" for excerpt in passages.evidence_passages):
+            rendered = (
+                "BM25-ranked candidate excerpts from the source text; the page extractor did not verify their relevance.\n\n"
+                + rendered
+            )
         text = await asyncio.to_thread(
             resolution_presentation._page_text_with_leads,
             rendered,
@@ -226,10 +320,15 @@ class TextRead:
     content_type: str | None
     lead: str = ""
     routing_body: bytes = b""
+    body: bytes = b""
+
+    @property
+    def retained_bytes(self) -> int:
+        return len(self.body)
 
     def present(self, policy: LadderPolicy, *, query: str, route: FetchRoute, now: datetime) -> FetchResult | None:
         del query, now
-        if policy.verdict.body_route(self.content_type or "", self.routing_body) != "text":
+        if policy.verdict.body_route(self.content_type or "", self.routing_body, self.url) != "text":
             return None
         phrase = matched_throttle_phrase(self.text)
         if phrase is not None:
@@ -266,12 +365,17 @@ class PdfRead:
     url: str
     http_status: int
     content_type: str | None
+    body: bytes = b""
+
+    @property
+    def retained_bytes(self) -> int:
+        return len(self.body)
 
     def present(self, policy: LadderPolicy, *, query: str, route: FetchRoute, now: datetime) -> FetchResult | None:
         del now
-        if policy.verdict.body_route(self.content_type or "", b"%PDF-") != "document":
+        if policy.verdict.body_route(self.content_type or "", b"%PDF-", self.url) != "document":
             return None
-        pdf = document_cache.cached_document(self.url)
+        pdf = cached_document(self.url)
         if pdf is None:
             return None
         read = policy.verdict.document(pdf, query=query, max_chars=policy.per_url_max_chars, source_url=self.url)
@@ -294,10 +398,11 @@ class SourceRead:
     http_status: int
     content_type: str | None
     source: ParsedSource
+    body: bytes = b""
 
     @property
     def retained_bytes(self) -> int:
-        return self.source.retained_bytes
+        return self.source.retained_bytes + len(self.body)
 
     def present(self, policy: LadderPolicy, *, query: str, route: FetchRoute, now: datetime) -> FetchResult:
         del now
@@ -388,6 +493,47 @@ class ImageRead:
             navigation_only=True,
         )
 
+    async def present_image(
+        self, policy: LadderPolicy, *, query: str, route: FetchRoute, now: datetime, budget_seconds: float
+    ) -> FetchResult:
+        if policy.caller == "gap_fill_v2":
+            return self.present(policy, query=query, route=route, now=now)
+        started = monotonic()
+        try:
+            image = await asyncio.to_thread(normalize_image, self.source.body, source_url=self.url, final_url=self.url)
+        except ImageReadError:
+            return FetchResult(
+                url=self.url,
+                status="unreadable_document",
+                text="",
+                http_status=self.http_status,
+                content_type=self.source.content_type,
+                status_reason="malformed",
+                route=route,
+            )
+        text = await digest_image(image.png_bytes, query, budget_seconds=budget_seconds - (monotonic() - started))
+        if not text:
+            return FetchResult(
+                url=self.url,
+                status="error",
+                text="",
+                http_status=self.http_status,
+                content_type=self.source.content_type,
+                status_reason="image_reader_failed",
+                route=route,
+            )
+        capped_text = (
+            _truncate_with_marker(text, policy.per_url_max_chars, self.url) if policy.per_url_max_chars else text
+        )
+        return FetchResult(
+            url=self.url,
+            status="success",
+            text=capped_text,
+            http_status=self.http_status,
+            content_type=self.source.content_type,
+            route=route,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class WaybackRead:
@@ -402,6 +548,17 @@ class WaybackRead:
     live_failure_class: str | None
     live_exc: str | None
     live_server: str | None
+
+    @property
+    def retained_bytes(self) -> int:
+        return getattr(self.artifact, "retained_bytes", 0)
+
+    def lead(self, now: datetime) -> str:
+        """The archived-copy disclosure every reading of this capture owes."""
+        age_days = snapshot_age_days(self.snapshot, now)
+        if age_days is None:
+            raise RuntimeError(f"archived copy of {self.url} has no usable capture date")
+        return wayback_lead(self.snapshot, age_days, self.live_status)
 
     def present(self, policy: LadderPolicy, *, query: str, route: FetchRoute, now: datetime) -> FetchResult | None:
         uncapped_policy = replace(policy, per_url_max_chars=None)
@@ -424,7 +581,7 @@ class WaybackRead:
                 server=self.live_server,
                 route="wayback",
             )
-        lead = wayback_lead(self.snapshot, age_days, self.live_status)
+        lead = self.lead(now)
         return replace(
             snapshot_read,
             url=self.url,
@@ -450,6 +607,10 @@ class WaybackRead:
                 route=route,
                 now=now,
                 budget_seconds=budget_seconds,
+            )
+        elif isinstance(self.artifact, ImageRead):
+            snapshot_read = await self.artifact.present_image(
+                policy, query=query, route=route, now=now, budget_seconds=budget_seconds
             )
         else:
             snapshot_read = await asyncio.to_thread(
@@ -477,7 +638,7 @@ class WaybackRead:
                 server=self.live_server,
                 route="wayback",
             )
-        lead = wayback_lead(self.snapshot, age_days, self.live_status)
+        lead = self.lead(now)
         text = await asyncio.to_thread(
             resolution_presentation._lead_then_capped_body,
             lead,
@@ -496,18 +657,62 @@ class _Entry:
     sequence: int
 
 
-_CACHE: OrderedDict[str, _Entry] = OrderedDict()
-_ENTRIES: OrderedDict[int, _Entry] = OrderedDict()
-_SEQUENCES = count()
+@dataclass(slots=True)
+class _Store:
+    aliases: OrderedDict[str, _Entry] = field(default_factory=OrderedDict)
+    entries: OrderedDict[int, _Entry] = field(default_factory=OrderedDict)
+    sequences: count[int] = field(default_factory=count)
+    digests: OrderedDict[_DigestCacheKey, DigestPassages] = field(default_factory=OrderedDict)
+    tasks: dict[_DigestCacheKey, asyncio.Task[DigestPassages]] = field(default_factory=dict)
+    waiters: dict[_DigestCacheKey, int] = field(default_factory=dict)
+    documents: OrderedDict[str, document_text.PdfText] = field(default_factory=OrderedDict)
+
+
+_DEFAULT_STORE = _Store()
+_STORE = ContextVar("run_cache", default=_DEFAULT_STORE)
+
+
+@contextmanager
+def cache_scope() -> Iterator[None]:
+    """Share fresh fetches, digests and documents with child tasks until the scope exits."""
+    token = _STORE.set(_Store())
+    try:
+        yield
+    finally:
+        _STORE.reset(token)
+
+
+def documents() -> OrderedDict[str, document_text.PdfText]:
+    return _STORE.get().documents
+
+
+def cached_document(url: str) -> document_text.PdfText | None:
+    """Return the parsed PDF and mark it recently used."""
+    cache = documents()
+    pdf = cache.get(url)
+    if pdf is not None:
+        cache.move_to_end(url)
+    return pdf
+
+
+def aliases_for(url: str) -> frozenset[str]:
+    store = _STORE.get()
+    entry = store.aliases.get(url)
+    return frozenset() if entry is None else frozenset(entry.aliases)
 
 
 async def get(url: str, *, policy: LadderPolicy, query: str, now: datetime, budget_s: float) -> FetchResult | None:
-    entry = _CACHE.get(url)
+    store = _STORE.get()
+    entry = store.aliases.get(url)
     if entry is None:
         return None
     if isinstance(entry.artifact, SourceRead):
         presentation = _present_source(
             entry.artifact, policy, query=query, route=entry.route, now=now, budget_s=budget_s
+        )
+    elif isinstance(entry.artifact, ImageRead):
+        presentation = entry.artifact.present_image(
+            policy, query=query, route=entry.route, now=now, budget_seconds=budget_s
         )
     elif isinstance(entry.artifact, (HtmlRead, WaybackRead)):
         presentation = entry.artifact.present_html(
@@ -521,15 +726,15 @@ async def get(url: str, *, policy: LadderPolicy, query: str, now: datetime, budg
         presentation = asyncio.to_thread(entry.artifact.present, policy, query=query, route=entry.route, now=now)
     result = await asyncio.wait_for(presentation, timeout=max(0.0, budget_s))
     if result is None:
-        if _CACHE.get(url) is entry:
-            _CACHE.pop(url)
+        if store.aliases.get(url) is entry:
+            store.aliases.pop(url)
             entry.aliases.discard(url)
             if not entry.aliases:
-                _ENTRIES.pop(entry.sequence, None)
+                store.entries.pop(entry.sequence, None)
         return None
-    if _CACHE.get(url) is entry:
-        _CACHE.move_to_end(url)
-        _ENTRIES.move_to_end(entry.sequence)
+    if store.aliases.get(url) is entry:
+        store.aliases.move_to_end(url)
+        store.entries.move_to_end(entry.sequence)
     return replace(result, cache_hit=True)
 
 
@@ -577,49 +782,74 @@ def _release_source_gate(worker: asyncio.Task[FetchResult], gate: asyncio.Semaph
         gate.release()
 
 
-def put(requested_url: str, artifact: ReadArtifact, *, route: FetchRoute) -> None:
-    aliases = set(dict.fromkeys((requested_url, artifact.url)))
-    entry = _Entry(artifact=artifact, route=route, aliases=aliases, sequence=next(_SEQUENCES))
-    _ENTRIES[entry.sequence] = entry
-    for key in aliases:
-        previous = _CACHE.get(key)
+def put(requested_url: str, artifact: ReadArtifact, *, route: FetchRoute, aliases: Iterable[str] = ()) -> None:
+    store = _STORE.get()
+    cache_aliases = {requested_url, artifact.url, *aliases}
+    entry = _Entry(artifact=artifact, route=route, aliases=cache_aliases, sequence=next(store.sequences))
+    store.entries[entry.sequence] = entry
+    for key in cache_aliases:
+        previous = store.aliases.get(key)
         if previous is not None:
             previous.aliases.discard(key)
             if not previous.aliases:
-                _ENTRIES.pop(previous.sequence, None)
-        _CACHE[key] = entry
-        _CACHE.move_to_end(key)
+                store.entries.pop(previous.sequence, None)
+        store.aliases[key] = entry
+        store.aliases.move_to_end(key)
     _evict_to_bounds()
 
 
 def _evict_to_bounds() -> None:
-    while len(_ENTRIES) > _MAX_ENTRIES or _retained_bytes() > LOCAL_SOURCE_CACHE_MAX_BYTES:
-        _, entry = _ENTRIES.popitem(last=False)
+    store = _STORE.get()
+    while len(store.entries) > _MAX_ENTRIES or _retained_bytes() > LOCAL_SOURCE_CACHE_MAX_BYTES:
+        _, entry = store.entries.popitem(last=False)
         for alias in entry.aliases:
-            if _CACHE.get(alias) is entry:
-                _CACHE.pop(alias)
+            if store.aliases.get(alias) is entry:
+                store.aliases.pop(alias)
 
 
 def _retained_bytes() -> int:
-    return sum(getattr(entry.artifact, "retained_bytes", 0) for entry in _ENTRIES.values())
+    store = _STORE.get()
+    return sum(getattr(entry.artifact, "retained_bytes", 0) for entry in store.entries.values())
+
+
+def _mark_recently_used(url: str) -> None:
+    store = _STORE.get()
+    store.aliases.move_to_end(url)
+    store.entries.move_to_end(store.aliases[url].sequence)
 
 
 def local_source_for(url: str) -> ParsedSource | None:
-    entry = _CACHE.get(url)
-    if entry is None or not isinstance(entry.artifact, SourceRead):
+    artifact = source_read_for(url)
+    if not isinstance(artifact, SourceRead):
         return None
-    _CACHE.move_to_end(url)
-    _ENTRIES.move_to_end(entry.sequence)
-    return entry.artifact.source
+    _mark_recently_used(url)
+    return artifact.source
+
+
+def archived_read_for(url: str) -> WaybackRead | None:
+    """The archived capture standing in for ``url``, or None when its live response was read."""
+    entry = _STORE.get().aliases.get(url)
+    return entry.artifact if entry is not None and isinstance(entry.artifact, WaybackRead) else None
+
+
+def source_read_for(url: str) -> SourceRead | HtmlRead | TextRead | PdfRead | ImageRead | None:
+    """The read held for ``url``; an archived one owes :meth:`WaybackRead.lead` wherever it is shown."""
+    store = _STORE.get()
+    entry = store.aliases.get(url)
+    if entry is None:
+        return None
+    artifact = entry.artifact
+    if isinstance(artifact, WaybackRead):
+        artifact = artifact.artifact
+    return artifact if isinstance(artifact, (SourceRead, HtmlRead, TextRead, PdfRead, ImageRead)) else None
 
 
 def image_source_for(url: str) -> ImageSource | None:
-    entry = _CACHE.get(url)
-    if entry is None or not isinstance(entry.artifact, ImageRead):
+    artifact = source_read_for(url)
+    if not isinstance(artifact, ImageRead):
         return None
-    _CACHE.move_to_end(url)
-    _ENTRIES.move_to_end(entry.sequence)
-    return entry.artifact.source
+    _mark_recently_used(url)
+    return artifact.source
 
 
 def with_lead(artifact: ReadArtifact, lead: str, *, url: str) -> ReadArtifact:
@@ -629,8 +859,13 @@ def with_lead(artifact: ReadArtifact, lead: str, *, url: str) -> ReadArtifact:
 
 
 def clear() -> None:
-    _CACHE.clear()
-    _ENTRIES.clear()
+    store = _STORE.get()
+    for task in store.tasks.values():
+        task.cancel()
+    store.tasks.clear()
+    store.digests.clear()
+    store.aliases.clear()
+    store.entries.clear()
 
 
 def cacheable(artifact: ReadArtifact) -> bool:

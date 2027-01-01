@@ -44,9 +44,12 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import async_playwright
+
 from metaculus_bot.constants import RENDERED_DOM_MAX_CHARS
 from metaculus_bot.research.fetch_ladder import guard
-from metaculus_bot.research.http_fetch import BROWSER_HEADERS
+from metaculus_bot.research.http_fetch import BROWSER_HEADERS, headers_for_host
 from metaculus_bot.research.public_suffix import registrable_domain
 
 logger = logging.getLogger(__name__)
@@ -481,7 +484,8 @@ async def _vet_route(route: Any, request: Any, playwright_error: type[BaseExcept
     """
     try:
         if await guard.is_public_http_url(request.url):
-            await route.continue_()
+            host = urlparse(request.url).hostname or ""
+            await route.continue_(headers=headers_for_host(host))
         else:
             await route.abort("blockedbyclient")
     except playwright_error as exc:  # the teardown race documented above, not a broad catch
@@ -512,7 +516,7 @@ def _block_web_socket(web_socket_route: Any) -> None:
     edges, and it is unmeasured. Chromium's own Local Network Access check stands behind the
     Worker residual for local and loopback targets (see the route-guard comment in
     :func:`_render_in_context`), and a filtering forward proxy is the remedy that would make
-    this a boundary (FUTURE.md item 8).
+    this a boundary (item 8 of the retired design log (git history)).
 
     The log line is INFO, deliberately: ``cli.py`` configures the root logger at INFO, so a DEBUG
     line is dropped in every real run, and this line is the only record that a page's socket-fed
@@ -701,7 +705,7 @@ async def _navigate_and_read_dom(
     from, so the compare is like with like, and the predicate fails shut
     (:func:`_landed_off_host`): ``about:blank`` is nobody's host and falls through to the empty
     read it always produced, and every other scheme is a stranger. One deliberate departure from
-    the design note in FUTURE.md item 8, which also asked for the goto response's URL to be
+    the design note in item 8 of the retired design log (git history), which also asked for the goto response's URL to be
     compared when a response exists: only ``page.url`` is checked, because after the settle it is
     the authoritative record of the document whose DOM is read, and the response URL adds no
     DOM-safety value (an off-host response whose document then navigated the frame back onto the
@@ -1023,20 +1027,17 @@ async def render_page(
     The failure boundary around the browser is split three ways, and the split is the point.
     Playwright's own ``Error`` keeps the once-per-process latch: a launch that cannot find the
     executable is "the renderer is unavailable" and one line per run is the right volume.
-    Anything else is a bug in this module or a dependency behaving unexpectedly, and it is
-    logged with a full traceback EVERY time — one line per run and then silence was how a
-    programming error in the render path hid behind the latch (2026-09-03). It is still
-    swallowed rather than raised, because a raise here propagates out of the Tier-1 provider's
-    ``gather`` and cancels the question's OTHER pages, which is the one thing a rung failure
-    must never do.
+    Runtime errors from the driver and OS-level launch failures are logged with a full traceback
+    every time. They are swallowed because a raise here propagates out of the Tier-1 provider's
+    ``gather`` and cancels the question's other pages. Other unexpected exceptions propagate, so
+    a bug in this module cannot be mistaken for an unavailable renderer.
 
     ``host_gate`` is the caller's own per-host politeness semaphore for this URL — passed in
     rather than derived, because the two fetch paths keep separate maps (Tier-1's is
     loop-wide across concurrent questions; v2's is its own module global). It is acquired
     OUTSIDE the launch cap, in that order, and HELD across the launch-cap queue, the launch,
     the navigation, the settle and the teardown, because Chromium dials that host itself. Both
-    acquires are unbounded by design (bounding them is the operator's reserved call, FUTURE.md
-    item 5), which is why the navigation budget is recomputed only once both are held: pass
+    acquires are unbounded by design (bounding them is the operator's reserved call, backlog task-14 "The 45 s resolution-source wall discards pages that already succeeded"), which is why the navigation budget is recomputed only once both are held: pass
     ``deadline_monotonic_s`` and the goto gets what is left of it less the post-goto tail, or
     the render declines under ``RENDER_MIN_GOTO_MS`` before a browser is launched
     (:func:`_goto_budget_ms`).
@@ -1053,15 +1054,6 @@ async def render_page(
         raise RenderTimeout(
             f"a render of {urlparse(url).netloc} already ran to no DOM this run: cut off, or a failed navigation"
         )
-    try:
-        from playwright.async_api import (  # noqa: PLC0415  # HARNESS-SCAN-EXEMPT-function-level-import
-            Error as PlaywrightError,
-        )
-        from playwright.async_api import async_playwright  # noqa: PLC0415  # HARNESS-SCAN-EXEMPT-function-level-import
-    except Exception as exc:  # noqa: BLE001  # HARNESS-SCAN-EXEMPT-broad-except  # optional-dep import boundary: playwright missing/broken degrades the rendered rung, never the run
-        _warn_playwright_unavailable_once(exc)
-        return None
-
     # Pin Chromium's DNS to a single pre-vetted public IP BEFORE launch. If the host can't be
     # resolved to a public address, fail closed: skip Chromium and let the caller's ladder fall
     # back (same graceful-failure signal as a playwright-unavailable / render-error return).
@@ -1123,7 +1115,7 @@ async def render_page(
     except PlaywrightError as exc:
         _warn_playwright_unavailable_once(exc)
         return None
-    except Exception:  # HARNESS-SCAN-EXEMPT-broad-except  # soft-fail boundary for the rendered rung: a raise here cancels the question's sibling pages (see the docstring); logged in full every time so it can never be silent
+    except (OSError, RuntimeError):
         logger.exception(
             "rendered fetch failed unexpectedly for %s; leaving the plain result standing", urlparse(url).netloc
         )
@@ -1247,7 +1239,7 @@ async def _render_in_context(
     # Chromium's feature lists and vendor docs rather than observed, because the test suite blocks every real
     # browser launch, and it is a browser default we neither pin nor assert. A filtering forward proxy is the
     # only remedy that covers every channel at connect time,
-    # and it stays deferred as its own change: FUTURE.md item 8 under "Resolution-source fetcher: Tier-2 LLM
+    # and it stays deferred as its own change: item 8 of the retired design log (git history) under "Resolution-source fetcher: Tier-2 LLM
     # fetch + oversized-source summarization" carries the ranked candidates. Harvested JSON passes the guard
     # below like any other response, so a harvestable response is one Chromium was allowed to dial.
     async def _guard_route(route: Any, request: Any) -> None:

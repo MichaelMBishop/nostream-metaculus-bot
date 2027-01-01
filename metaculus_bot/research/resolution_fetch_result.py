@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 from metaculus_bot.constants import RESOLUTION_SOURCE_WAYBACK_MAX_AGE_DAYS
 from metaculus_bot.research.http_fetch import MAX_UNDECODABLE_CHAR_RATIO, DatawrapperChartRef
 from metaculus_bot.research.image_leads import ImageLead
+from metaculus_bot.research.source_evidence import SourceExcerpt
 
 # `stale_data` has two producers, and only one of them earns the benign diagnostics token.
 # The Tier-2 Datawrapper hop reached a dataset whose Last-Modified is outside the freshness
@@ -95,10 +96,10 @@ from metaculus_bot.research.image_leads import ImageLead
 # url_context tool reported zero successful retrievals, so whatever text came back is recall
 # rather than a read of the page, and it is DISCARDED rather than rendered. Its own token because
 # it is the one failure that cost money, and because it says something no other status does —
-# the host answered a third-party fetcher's request with nothing while refusing ours. Mirrors the
-# cited-link floor `gemini_search` applies and the identical guard on gap-fill v2's
-# `read_document`; the receipt for why is Q38195 (2026-07-19), where 30 search queries and no
-# verified cited links produced a confident fabricated table with fake `[primary]` tags.
+# the host answered a third-party fetcher's request with nothing while refusing ours. The
+# identical guard sits on gap-fill v2's `read_document`; the receipt for why is Q38195
+# (2026-07-19), where 30 search queries and no verified cited links produced a confident
+# fabricated table with fake `[primary]` tags.
 FetchStatus = Literal[
     "success",
     "throttled",
@@ -164,6 +165,7 @@ FetchStatusReason = Literal[
     "metaculus_self_ref",
     "oversize_document",
     "image_needs_reader",
+    "image_reader_failed",
     "undecodable_body",
 ]
 
@@ -538,11 +540,16 @@ class FetchResult:
     passages_returned: int | None = None
     passages_grounded: int | None = None
     fallback_used: bool | None = None
+    digest_outcome: str | None = None
+    digest_scope: str | None = None
+    evidence_passages: list[SourceExcerpt] = field(default_factory=list)
     # Small routing metadata only. Parsed source contents and raster bytes stay in the bounded
     # process-run cache, never in the archive-facing result.
     local_kind: LocalKind | None = None
     navigation_only: bool = False
     local_read_refused: bool = False
+    download_error: str | None = None
+    local_file: str | None = None
     image_leads: tuple[ImageLead, ...] = ()
 
     def __post_init__(self) -> None:
@@ -667,6 +674,12 @@ def _fetch_result_sources(results: list[FetchResult]) -> dict[str, str]:
             key = f"{key}#{n}"
         if r.chart_id is not None and r.status == "stale_data":
             sources[key] = "none"
+        elif (
+            r.status != "success"
+            and r.http_status is not None
+            and (r.http_status in {401, 429, 451} or 500 <= r.http_status <= 599)
+        ):
+            sources[key] = f"http_{r.http_status}"
         else:
             sources[key] = fetch_outcome_token(r)
     return sources

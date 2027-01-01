@@ -36,10 +36,11 @@ from math import log
 from time import monotonic
 from typing import Literal
 
-from pypdf import PdfReader
-from pypdf import filters as pypdf_filters
+from pypdf import Configuration, PdfReader, apply_configuration
 from pypdf.errors import DependencyError, PyPdfError
 from pypdf.generic import Destination
+
+from metaculus_bot.research.source_evidence import SourceExcerpt
 
 # Everything the reader and page-text paths raise on a mangled PDF, enumerated rather than
 # blanket-caught. pypdf's own tree hangs off PyPdfError (PdfReadError, PdfStreamError,
@@ -47,7 +48,10 @@ from pypdf.generic import Destination
 # sits outside it, and the parser also raises plain stdlib types from inside the same paths
 # (counted in pypdf 6.16.2 across _reader / _page / _doc_common / generic / _utils / filters:
 # ValueError x23, TypeError x12, NotImplementedError x6, KeyError x5, IndexError x3, and the
-# two Unicode errors under UnicodeError). The handful of bare `raise Exception` sites in
+# two Unicode errors under UnicodeError). Three more come from one damaged object in an otherwise
+# readable file, reproduced in 6.21.4 and 7.4.2: AttributeError (a catalog entry pointing at a
+# missing object), AssertionError (a reference where a page expects text) and OverflowError (a
+# font's character map listing codes past its declared width). The handful of bare `raise Exception` sites in
 # pypdf are deliberately NOT in here: those are pypdf bugs and swallowing one would hide a
 # real defect. Four of the five guarded blocks below wrap exactly one pypdf call with none
 # of this module's own logic inside it, so a KeyError from our code still crashes the way it
@@ -63,9 +67,12 @@ _PDF_ERRORS: tuple[type[Exception], ...] = (
     DependencyError,
     ValueError,
     TypeError,
+    AssertionError,
+    AttributeError,
     KeyError,
     IndexError,
     NotImplementedError,
+    OverflowError,
     UnicodeError,
 )
 
@@ -75,8 +82,8 @@ _PDF_ERRORS: tuple[type[Exception], ...] = (
 # yielded 1.2 M chars of "text". None of the module's other bounds catch that. The caller's
 # body-size limit caps the COMPRESSED bytes, max_pages does not help when one page carries the
 # whole stream, and max_seconds is only checked between pages (see _read_pages), so the one
-# bound that reaches inside a single page is pypdf's own decoded-output cap, which its
-# `filters.decompress` docstring documents as ours to lower. A breach arrives as
+# bound that reaches inside a single page is pypdf's decoded-output cap, which the public
+# Configuration API lets this module lower. A breach arrives as
 # LimitReachedError, a PyPdfError already in _PDF_ERRORS, so an over-large page costs that page
 # ("") exactly like a decode failure and its siblings still read.
 #
@@ -86,14 +93,17 @@ _PDF_ERRORS: tuple[type[Exception], ...] = (
 # alone: it caps the declared /Length, which is ENCODED bytes — the wrong quantity, and an
 # encoded cap below the caller's body limit would refuse streams whose decoded size is fine.
 #
-# Set once at import and process-global, which is what pypdf's knobs are; every consumer of
-# this module wants the same bound, and nothing else in the bot reads PDFs.
+# The cap is applied only while this module parses a PDF, with pypdf's context-local configuration.
 PDF_MAX_DECODED_STREAM_BYTES = 8_000_000
 
-pypdf_filters.ZLIB_MAX_OUTPUT_LENGTH = PDF_MAX_DECODED_STREAM_BYTES
-pypdf_filters.LZW_MAX_OUTPUT_LENGTH = PDF_MAX_DECODED_STREAM_BYTES
-pypdf_filters.RUN_LENGTH_MAX_OUTPUT_LENGTH = PDF_MAX_DECODED_STREAM_BYTES
-pypdf_filters.MAX_ARRAY_BASED_STREAM_OUTPUT_LENGTH = PDF_MAX_DECODED_STREAM_BYTES
+_PDF_CONFIGURATION = Configuration(
+    array_based_stream_maximum_output_length=PDF_MAX_DECODED_STREAM_BYTES,
+    ascii85_maximum_output_length=PDF_MAX_DECODED_STREAM_BYTES,
+    brotli_maximum_output_length=PDF_MAX_DECODED_STREAM_BYTES,
+    lzw_maximum_output_length=PDF_MAX_DECODED_STREAM_BYTES,
+    run_length_maximum_output_length=PDF_MAX_DECODED_STREAM_BYTES,
+    zlib_maximum_output_length=PDF_MAX_DECODED_STREAM_BYTES,
+)
 
 _PDF_MAGIC = b"%PDF-"
 
@@ -160,7 +170,7 @@ DIGEST_MAX_OUTLINE_ENTRIES = 25
 
 # One wording for "we read this document and it does not discuss the ask", used with the
 # query appended and, on a blank query, alone.
-_NO_MATCH_SENTENCE = "No passage in this document matched the query"
+_NO_MATCH_SENTENCE = "No passage in the text read matched the query"
 
 UnreadableReason = Literal["", "encrypted", "malformed"]
 TruncationCause = Literal["", "pages", "seconds"]
@@ -218,6 +228,9 @@ class DocumentDigest:
 
     block: str
     passages: int
+    outcome: Literal["answered", "no_match", "partial_no_match", "unreadable", "empty_text"] = "answered"
+    scope: str = "complete_document"
+    evidence_passages: tuple[SourceExcerpt, ...] = ()
 
 
 def is_pdf_body(body: bytes) -> bool:
@@ -241,24 +254,39 @@ def extract_pdf_text(body: bytes, *, max_pages: int, max_seconds: float) -> PdfT
 
     CPU-bound; run it in a thread from async code.
     """
-    reader, reason = _open_reader(body)
-    if reader is None:
-        return PdfText(page_count=0, pages_read=0, pages=(), truncated_by="", outline=(), unreadable_reason=reason)
+    with apply_configuration(_PDF_CONFIGURATION):
+        reader, reason = _open_reader(body)
+        if reader is None:
+            return PdfText(
+                page_count=0,
+                pages_read=0,
+                pages=(),
+                truncated_by="",
+                outline=(),
+                unreadable_reason=reason,
+            )
 
-    page_count = _page_count(reader)
-    if page_count is None:
-        return PdfText(page_count=0, pages_read=0, pages=(), truncated_by="", outline=(), unreadable_reason="malformed")
+        page_count = _page_count(reader)
+        if page_count is None:
+            return PdfText(
+                page_count=0,
+                pages_read=0,
+                pages=(),
+                truncated_by="",
+                outline=(),
+                unreadable_reason="malformed",
+            )
 
-    outline = _read_outline(reader)
-    pages, truncated_by = _read_pages(reader, page_count=page_count, max_pages=max_pages, max_seconds=max_seconds)
-    return PdfText(
-        page_count=page_count,
-        pages_read=len(pages),
-        pages=pages,
-        truncated_by=truncated_by,
-        outline=outline,
-        unreadable_reason="",
-    )
+        outline = _read_outline(reader)
+        pages, truncated_by = _read_pages(reader, page_count=page_count, max_pages=max_pages, max_seconds=max_seconds)
+        return PdfText(
+            page_count=page_count,
+            pages_read=len(pages),
+            pages=pages,
+            truncated_by=truncated_by,
+            outline=outline,
+            unreadable_reason="",
+        )
 
 
 def has_text_layer(pdf: PdfText) -> bool:
@@ -402,17 +430,35 @@ def digest_pdf(pdf: PdfText, *, query: str, top_k: int, max_chars: int | None, s
     sections = [_digest_header(pdf, source_url=source_url)]
     if pdf.unreadable_reason:
         sections.append(f"The document could not be parsed ({pdf.unreadable_reason}); no text was extracted.")
-        return DocumentDigest(block=_truncate_digest("\n\n".join(sections), max_chars), passages=0)
+        return DocumentDigest(
+            block=_truncate_digest("\n\n".join(sections), max_chars),
+            passages=0,
+            outcome="unreadable",
+            scope="unreadable",
+        )
 
+    scope = "partial_document" if pdf.truncated_by else "complete_document"
     sections.extend(_digest_outline(pdf.outline))
     text, page_breaks = joined_page_text(pdf)
     if not text.strip():
         sections.append("No extractable text layer: the pages carry images rather than text.")
-        return DocumentDigest(block=_truncate_digest("\n\n".join(sections), max_chars), passages=0)
+        return DocumentDigest(
+            block=_truncate_digest("\n\n".join(sections), max_chars),
+            passages=0,
+            outcome="empty_text",
+            scope=scope,
+        )
 
     passages = select_passages(text, query, top_k=top_k, page_breaks=page_breaks)
     sections.append(_digest_passages(passages, query=query))
-    return DocumentDigest(block=_truncate_digest("\n\n".join(sections), max_chars), passages=len(passages))
+    block = _truncate_digest("\n\n".join(sections), max_chars)
+    return DocumentDigest(
+        block=block,
+        passages=len(passages),
+        outcome="answered" if passages else ("partial_no_match" if pdf.truncated_by else "no_match"),
+        scope=scope,
+        evidence_passages=_rendered_evidence(passages, block, source_url=source_url),
+    )
 
 
 def digest_text(text: str, *, query: str, top_k: int, max_chars: int | None, source_url: str) -> DocumentDigest:
@@ -432,7 +478,22 @@ def digest_text(text: str, *, query: str, top_k: int, max_chars: int | None, sou
         source_url=source_url,
         source_chars=len(text),
     )
-    return DocumentDigest(block=block, passages=len(passages))
+    return DocumentDigest(
+        block=block,
+        passages=len(passages),
+        outcome="answered" if passages else ("no_match" if text.strip() else "empty_text"),
+        scope="complete_text",
+        evidence_passages=_rendered_evidence(passages, block, source_url=source_url),
+    )
+
+
+def _rendered_evidence(passages: list[Passage], block: str, *, source_url: str) -> tuple[SourceExcerpt, ...]:
+    """The selected passages that survived into the rendered ``block`` intact, as BM25 evidence."""
+    return tuple(
+        SourceExcerpt(source_url=source_url, text=passage.text, retrieval_method="bm25")
+        for passage in passages
+        if passage.text in block
+    )
 
 
 def render_flat_passages(
@@ -505,7 +566,7 @@ def _read_pages(
     100 levels of nesting), and a body built to maximize both measured a ceiling around 16 s. So
     the real worst case for one parse is the prologue plus ``max_seconds`` plus one page, and a
     caller that cancels the surrounding coroutine stops none of it, because the worker runs in a
-    thread. Recorded in FUTURE.md under "The PDF parse overruns ``max_seconds``".
+    thread. Recorded in the retired design log (git history) under "The PDF parse overruns ``max_seconds``".
     """
     deadline = monotonic() + max_seconds
     limit = min(page_count, max_pages)
@@ -547,8 +608,8 @@ def _read_outline(reader: PdfReader) -> tuple[tuple[str, int], ...]:
 
 # Counts entries APPENDED, so a nested list or an untitled Destination is popped without
 # incrementing it. That makes this a cap on what the walk can hand the digest, and not a cap on
-# how much of pypdf's tree the walk visits; pypdf's own OUTLINE_MAX_ENTRIES = 100_000 is the only
-# bound on the visit itself. Recorded in FUTURE.md under "The PDF parse overruns `max_seconds`".
+# how much of pypdf's tree the walk visits; pypdf's own outline_maximum_entries = 100_000 is the only
+# bound on the visit itself. Recorded in the retired design log (git history) under "The PDF parse overruns `max_seconds`".
 OUTLINE_MAX_ENTRIES_WALKED = 2_000
 
 

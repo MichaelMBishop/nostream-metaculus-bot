@@ -79,6 +79,8 @@ async def test_parent_comment_failure_preserves_comment_owned_state_after_final_
         _research: str,
         llm: GeneralLlm,
         _chart_b64: str | None = None,
+        *,
+        peer_images=(),
     ) -> ReasonedPrediction[float]:
         values = {"test/forecaster-one": 0.20, "test/forecaster-two": 0.80}
         return _prediction(values[llm.model], llm.model)
@@ -119,7 +121,7 @@ The stacker reconciles the disagreement.
     stacker_invoke = AsyncMock(return_value=stacker_response)
     parent_comment_failure = RuntimeError("parent comment builder failed")
     with (
-        patch.object(bot, "run_research", new=AsyncMock(return_value="research")),
+        patch.object(bot, "run_research_with_loop", new=AsyncMock(return_value=("research", None))),
         patch.object(bot, "_make_prediction", new=model_call),
         patch.object(bot, "_aggregate_predictions", new=aggregate_then_seed_skip_state),
         patch.object(bot._pipeline.stacker_llm, "invoke", new=stacker_invoke),

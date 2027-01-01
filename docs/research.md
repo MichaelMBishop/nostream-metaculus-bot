@@ -18,27 +18,31 @@ Every question goes through `ResearchOrchestrator.run_research`
    question id so a replayed backtest doesn't re-pay for the same pull. Live runs
    don't cache (`_lookup_research_cache`, `research/orchestrator.py`).
 2. **Provider selection.** `_select_research_providers`
-   (`research/orchestrator.py`) picks exactly one **primary** provider, then
-   appends every enabled **add-on** provider. Each add-on is behind its own env
-   flag, so the set that actually runs depends on configuration.
+   (`research/orchestrator.py`) selects AskNews as the only possible **primary**
+   provider, then appends every enabled **add-on** provider. Each add-on is
+   behind its own env flag, so the set that actually runs depends on configuration.
 3. **Parallel fan-out.** `_run_providers_parallel`
    (`research/orchestrator.py`) runs all selected providers concurrently via
    `asyncio.gather`. One provider failing never kills the phase; the failure is
-   recorded as a per-provider result and the rest proceed. Global concurrency is
-   bounded by a semaphore sized by `DEFAULT_MAX_CONCURRENT_RESEARCH`.
+   recorded as a per-provider result and the rest proceed. A failed AskNews
+   primary does not trigger a Perplexity or Exa replacement. Global concurrency
+   is bounded by a semaphore sized by `DEFAULT_MAX_CONCURRENT_RESEARCH`.
 4. **Assembly.** Each provider's output is prefixed with a fixed `##` section
    header (`provider_header`, `research/section_format.py`) and the sections
-   are joined with `---` rules. Any stray `#`/`##` heading inside a provider's
-   body is demoted two levels so it never competes with the section headers.
-5. **Gap-fill.** Two second-pass gap-fill passes (v1 and v2) run concurrently on
-   the assembled bundle and append their own sections. See "Gap-fill" below.
+   are joined with `---` rules. A provider's body that uses `#` or `##`
+   has all its headings demoted two levels so none competes with the section headers.
+5. **Agentic research loop.** Opus 5.6 at high effort researches the assembled
+   bundle with tools including Python, then forecasts by continuing the same
+   conversation. Gap-fill v1 was removed (backlog decision-43). Astra and Sol
+   read the bundle, Opus's peer transcript and anything it opened while forecasting.
 6. **Diagnostics + persistence.** A provider-diagnostics block (which provider
    succeeded, char counts, latency) is logged and stashed for the published
    Metaculus comment, but is deliberately kept OUT of the text forecasters read.
    If a research sink is wired, the full record is written for backtest replay.
 
-The single string returned from `run_research` is what every forecaster in the
-ensemble reads verbatim.
+The research bundle is read by Astra and Sol alongside Opus's peer transcript.
+Opus reads the bundle in its research conversation and continues that
+conversation to forecast.
 
 `research/section_format.py` also owns `detect_providers` and `detect_gap_fill`,
 which decode section headers for both the log and comment backfill scripts. The
@@ -73,13 +77,6 @@ briefing. Alertable by operator decision 2026-07-26 on quality grounds: provider
 from POST-summarizer text, so a permanently dead summarizer would otherwise degrade every briefing
 while AskNews keeps reporting `status="ok"`.
 
-**`gap_fill_v1_error_count`.** A v1 analyzer, schema or resolver failure is alertable even though
-the stage returns the surviving first-pass research and publication continues. The v1 stage reports
-one failure per pass through its callback, including partial schema drift, while a valid empty
-analysis and legitimate triage drops stay at zero; an unexpected escape from the stage guard is
-counted like the v2 escape path. It is surfaced as `gap_fill_v1_errors` in the forecaster snapshot,
-the run summary and `alertable_count`, separately from budget cuts and v2 failures.
-
 **`gap_fill_v2_error_count`.** Genuine gap-fill-v2 CRASHES only, not idle "driver found nothing"
 runs and not deadline hits. It mirrors `provider_failure_count`: surfaced to the forecaster as
 `_gap_fill_v2_error_count` and folded into `alertable_count`, so a dead v2 feature reddens CI. A
@@ -95,7 +92,7 @@ its own alertable counter (`_time_budget_fast_path_count`, forecaster-side); wit
 the band just above the threshold, where the research window can still sit under research's
 configured worst case, degraded silently and the end-of-run census read all-clear. It is
 deduplicated per question through the `_research_budget_cut_seen` set, so a question losing a
-provider AND both gap-fill passes counts once, and fast-path questions are excluded so nothing
+provider and the research loop counts once, and fast-path questions are excluded so nothing
 double-charges.
 
 **`run_research`: the deadline-cancelled provider.** A provider cancelled at the research-phase
@@ -112,12 +109,10 @@ the published comment, stashed per question id in `run_research` and popped by
 **`run_research`: the sink's two provider lists.** `provider_results` is the authoritative
 per-provider outcome; `providers_used` is kept only for legacy archive readers.
 
-**`_select_research_provider`: the two Perplexity callbacks.** Each rung gets the vendor its env var
-pays for. Binding the bare `_call_perplexity` here would hand priority 3 the method's
-OpenRouter-first default, which is deliberate on the AskNews-fallback path (where
-`_attempt_research_fallback` prefers the cheap route) and wrong here, because it collapses the
-ladder's two Perplexity rungs into one and passes `api_key=None` whenever only `PERPLEXITY_API_KEY`
-is set.
+**`_select_research_provider`: AskNews is the only primary.** The selector returns AskNews when
+its credentials are available and the configured provider mode allows it; otherwise it returns an
+empty provider. Exa remains available to agentic gap-fill v2's `search_web` tool, not as a primary
+or replacement provider.
 
 **`_select_research_providers`: what the fast path can and cannot shed.** The optional providers all
 run CONCURRENTLY with the primary, whose own worst case (AskNews 300 s plus summarizer 300 s,
@@ -136,7 +131,7 @@ Chromium launch and the paid reader, decline instead, while its direct fetch and
 pre-summarization AskNews article text for the research archive, added as 2026-07-18 audit hygiene:
 the archive otherwise stores only the post-summarization briefing, so FETCH-versus-SUMMARIZE
 attribution and summarizer replays required fresh paid pulls. It stays empty when AskNews did not
-run, errored, or fell back to an already-prose provider.
+run or errored; the primary provider has no replacement path.
 
 **`_run_one`: draining the provider-detail registry.** A multi-source provider records its
 per-source outcome into the (question id, provider) registry during the call, so the question id is
@@ -145,11 +140,10 @@ over the size cap being the worked example, ride into `ProviderResult.details` i
 behind a healthy `ok`.
 
 **`_run_one`: which providers are summarized.** AskNews returns raw article markdown with no LLM
-prose, so it is summarized into an analyst briefing. Every other provider already emits LLM-written
-prose (native search, Gemini, Perplexity, Exa) or deterministic tables (financial data, prediction
-markets), so they pass through raw and take no lossy second-pass summarization. When AskNews fails
-and the run falls back to Perplexity or Exa, that fallback is already prose, so summarization is
-skipped there too.
+prose, so it is summarized into an analyst briefing. The add-on providers already emit LLM-written
+prose (native search, Gemini) or deterministic tables (financial data, prediction markets), so they
+pass through raw and take no lossy second-pass summarization. Exa is used by agentic gap-fill v2,
+outside this provider fan-out.
 
 **`_run_one`: empty raw skips the summarizer entirely.** There is nothing to brief from, and asking
 anyway spends a call to get either a refusal or an invented briefing, since the summarizer prompt
@@ -165,92 +159,28 @@ so the caller still records the cancellation as `status="deadline"`.
 recorded before raising: an errored result carries the error, not source detail, and a stale entry
 must not leak into a later same-key call.
 
-**`_fetch_research_with_fallback`: a vendor swap is degradation.** A swap on the PRIMARY provider is
-real degradation rather than a success: a different index, a different recency profile, and, because
-the fallback is already prose, no AskNews summarizer pass, so the briefing loses the per-article
-relevance gate, the `[PRE-WINDOW]` labeling and the recency reordering that the 2026-07-18 audit
-made load-bearing. It used to bump no counter and record no detail, so it read as healthy; a
-per-source loss token is now recorded so the diagnostics line and the schema-v2 archive carry it.
-Deliberately NOT a new alertable counter: folding one into `alertable_count` changes what CI treats
-as red, which is the operator's call.
-
-**`_attempt_research_fallback`: the ordering and the header keys.** The cost-ordered fallback list
-and why it diverges from the primary ladder are in "AskNews fallback (primary-only)" above. One
-further detail: the names this function returns are the same keys `provider_header` maps, so the
-section header follows the vendor that actually answered, automatically.
-
-**`_call_perplexity`: the market-odds policy.** This prompt carries the same narrowed market-odds
-policy as `web_research_prompt` and the direct-Perplexity provider, interpolated from the one
-definition in `prompts` rather than restated, because this copy kept the retired blanket "briefly
-research prediction markets" ask after that policy had been narrowed to the venues the live snapshot
-cannot cover. The no-speculation tail is this prompt's own and stays: it is an anti-fabrication rule
-about an empty result, not a second opinion on which venues to read.
-
-**`_call_perplexity`: explicit credential routing.** Keep this call site's routing explicit. Direct
-Perplexity passes `None`, while the OpenRouter route resolves its key before construction.
-
 **The degradation-counter property surface.** The research side's degradation counters live in
 `degradation_views`, along with their long "why is this alertable" rationales. The five one-line
 members at the bottom of `ResearchOrchestrator` are the orchestrator-attribute surface that
 `forecaster.py`, `cli.py` and `degradation_counters.py` read them through.
 
-## Primary provider: a priority ladder
+## Primary provider: AskNews only
 
-There is always exactly one primary provider, chosen by
-`choose_provider_with_name` (`research/providers.py`). It walks a fixed
-priority order and returns the first provider whose credentials are present:
+`choose_provider_with_name` (`research/providers.py`) selects AskNews when
+`ASKNEWS_CLIENT_ID` and `ASKNEWS_SECRET` are available and `RESEARCH_PROVIDER`
+allows it. `RESEARCH_PROVIDER=auto` uses AskNews when configured and otherwise
+selects the empty primary provider. `RESEARCH_PROVIDER=asknews` requires both
+AskNews credentials and fails if either is missing. `RESEARCH_PROVIDER=none`
+always selects the empty primary provider, even when the AskNews credentials are
+present. Unsupported override values behave like `auto`.
 
-1. **AskNews** if `ASKNEWS_CLIENT_ID` and `ASKNEWS_SECRET` are set. This is the
-   production case.
-2. **Exa.ai** (`SmartSearcher`) if `EXA_API_KEY` is set: a generic rundown
-   (`_exa_provider`, `research/providers.py`).
-3. **Perplexity direct** if `PERPLEXITY_API_KEY` is set. Model:
-   `PERPLEXITY_RESEARCH_MODEL` (`constants.py`); the function is
-   `_perplexity_provider` (`research/providers.py`), and its prompt explicitly
-   asks for prediction-market consideration unless the run is benchmarking.
-4. **Perplexity via OpenRouter** if `OPENROUTER_API_KEY` is set. Same function
-   called with `use_open_router=True`, same model, prefixed for the OpenRouter
-   route: `PERPLEXITY_RESEARCH_MODEL_VIA_OPENROUTER`.
-5. **Empty stub** if none of the above: research is just the add-on providers.
-
-In production the AskNews credentials are present, so Exa and the two Perplexity
-routes never run as the primary. They are fallbacks, not peers. To force a
-specific primary regardless of credentials, set `RESEARCH_PROVIDER=<name>`
-(`asknews` / `exa` / `perplexity` / `openrouter`); any other value behaves as
-auto. Forcing `asknews` without the AskNews creds fails loudly rather than
-silently picking a different provider.
-
-Exa and Perplexity client construction and invocation live in
-`research/providers.py` (`_invoke_exa_research` and
-`_invoke_perplexity_research`). Both the standalone provider factories and the
-orchestrator use these helpers. Each caller retains its existing prompt and
-constructor options: the Exa factory explicitly disables citation formatting,
-while the orchestrator uses SDK defaults; the Perplexity factory omits `api_key`,
-while the orchestrator passes `None` for direct access or resolves the OpenRouter
-key. These distinctions remain part of the call contract.
-
-The Perplexity prompt interpolates `OUTSIDE_VENUE_MARKET_ODDS_POLICY` rather than restating the
-market-odds ask, because a second copy of it drifted once. This provider is the primary whenever
-the AskNews credentials are absent, so its copy is live policy, and it kept the retired blanket
-"consider all relevant prediction markets" wording after the first-pass prompt had been narrowed
-to the venues the live market snapshot does not cover. Both helpers also pass `temperature=None`
-to pin provider-default sampling against a future `GeneralLlm` default flip, and the Perplexity
-model is built at `allowed_tries=1` so the elapsed-gated `invoke_with_transient_retry` wrapper is
-the only retry owner on that path. On the Exa side `temperature` is ignored outright when the
-model is a preconfigured `GeneralLlm`; `None` is what keeps litellm from applying a sampling
-param on the fallback string path.
-
-### AskNews fallback (primary-only)
-
-AskNews is the only primary that gets a runtime fallback. If the AskNews fetch
-raises, `_fetch_research_with_fallback` (`research/orchestrator.py`) tries a
-prose provider instead, in a **different** order than the primary ladder:
-OpenRouter-Perplexity first (cheapest, prose-returning), then direct Perplexity,
-then Exa last (its `SmartSearcher` spins up its own multi-search loop, the most
-expensive path). The primary ladder orders by index quality; this fallback list
-orders by cost, because it only ever fires after AskNews has already failed.
-It selects the first fallback with credentials; failure of that selected provider
-does not advance to another fallback.
+AskNews is the only primary provider. Exa remains available to agentic gap-fill
+v2's `search_web` tool, where it participates in the bounded research loop; it is
+not a primary provider or a replacement when AskNews fails. Perplexity is no
+longer part of the primary-provider path. If the AskNews request fails, its
+provider result records the failure and the remaining add-on providers and
+gap-fill stages continue with the evidence they collected. The failed AskNews
+request does not advance to another provider.
 
 One AskNews error is treated specially: a `403011` "subscription is not currently
 active" signature (`is_asknews_subscription_error`, `research/providers.py`) is
@@ -312,7 +242,7 @@ briefing rendered under the AskNews header as though it were research. The
 formatter now logs `ASKNEWS_NO_ARTICLES`, records an `articles: empty(no_articles)`
 source loss so the diagnostics line reads `empty | 0 chars | lost=articles:...`
 rather than a bare `empty`, and the orchestrator skips the summarizer call
-entirely. Gemini's cited-link floor is the same pattern one provider over.
+entirely. Gemini's suppression of answers that show no research is the same pattern one provider over.
 
 `_format_asknews_dual_sections` stays pure and does none of that reporting itself. The
 `ASKNEWS_NO_ARTICLES` WARN and the `lost=articles:...` registry token belong to
@@ -372,7 +302,7 @@ The 2026-07-18 revision to this prompt added three things worth calling out:
 
 ## Add-on providers (parallel, each independently gated)
 
-On top of the single primary, every enabled add-on provider runs in parallel.
+Alongside AskNews when it is selected, every enabled add-on provider runs in parallel.
 Each is behind its own env flag and produces its own `##` section. In production
 all of these are on.
 
@@ -396,9 +326,7 @@ The web plugin itself runs at `NATIVE_SEARCH_CONTEXT_SIZE` (`constants.py`, curr
 which is OpenAI's `search_context_size`: it sets how much retrieved page text comes back as input
 tokens, and that text is billed. `build_native_search_llm` takes a per-call
 `search_context_size` override the same way it takes `reasoning_effort` and `verbosity`, with no
-env read behind it because production runs a single size. The one consumer of that override is
-`scripts/probes/gap_fill_resolver_probe.py`, a paid, operator-gated probe that compares the
-gap-fill resolver's answers across context sizes and models.
+env read behind it because production runs a single size. The retired gap-fill resolver probe used that override to compare context sizes and models.
 
 The forecaster-facing text goes through `_strip_utm_source`, which removes the
 `?utm_source=openai` param OpenAI native search tags onto every citation URL. It is pure tracking
@@ -454,136 +382,34 @@ redirect is verified only when it resolves to an absolute HTTP(S) target. A
 non-redirect link is verified only when the response's `url_context` telemetry
 records a successful read of that exact URL. The formatter rewrites verified
 links to `<label> [N]`, shares a number when distinct redirect tokens resolve to
-the same target, and rewrites every other link to `<label> [unverified link]`.
+the same target, and writes every other link as `<label> (<url>) [link not auto-checked]`,
+so a reader can still open it (the URL was dropped until 2026-12-21). A search link written without
+a label (`[(url)]`, a gemini-3.8-flash habit) is resolved and numbered the same way.
 The `### Sources` block lists each numbered target as its resolved hostname and
 URL, never the model's label or a raw Google redirect token.
 
-The floor now asks whether the response cites at least one verified search hit.
-Successful `url_context` reads that the response does not cite do not pass the
-floor, and text with no verified cited links is suppressed with
-`GEMINI_UNGROUNDED_SUPPRESSED`. This blocks the Q38195 shape: confident prose
-with fake tier tags and no links. The provider still strips old numeric citation
-indices and runs `_check_attributions` / `rewrite_unsupported_attributions`
-against the verified source domains. Google's per-sentence `groundingSupports`
-alignment is gone; self-attribution is checked only for whether a cited link is
-a real search hit, using the same standard as the OpenRouter native-search
-provider's markdown citations. The resolved-link counts are recorded by
-`GEMINI_SELF_CITATION`.
+**An answer with no confirmed link is kept when it shows that it did research** (2026-12-21,
+`_shows_research`). Any one of these counts: a recorded search query or grounding chunk, a search link in the
+text (only the search tool hands those out), or a successful `url_context` read. The answer then opens with a
+one-line note saying that no link could be confirmed and that it is probably still right. This includes the
+case where resolving the links ran out of time. An answer that shows none of these is suppressed with
+`GEMINI_UNGROUNDED_SUPPRESSED`, as recall rather than research.
 
-**Attributions the response's verified source record cannot back.** Gemini also
-writes self-invented source-tier tags (`[A: NASA]`, `[B: Reuters]`,
-`[C: Time and Date]`), and across the 323 archived sections, 478 of the 681
-outlet-named tier attributions (70%) name an outlet absent from that same
-response's verified-domain list. q44953 claimed `[A: NASA]` for the eclipse path
-over a source list of perlan.is / guidetoiceland.is / timeanddate.com; q45401
-named 19 institutions (Bloomberg, FactSet, Goldman Sachs, Kalshi, AP, …) over a
-single verified domain. The forecaster prompts instruct weighting by source tier,
-so an unbacked tier tag is an authority claim we
-manufactured. `_check_attributions` → `rewrite_unsupported_attributions`
-(`research/gemini_attribution.py`, shipped 2026-09-01)
-replaces each one with `[unverified attribution]` at format time, after link
-rewriting and before the `### Sources` block is appended. The verified source
-labels are the single evidence base for both the check and the rendered block,
-so the two can never disagree about what our record says.
-A supported outlet in the same bracket survives verbatim with its own separator:
-`[A: FDA, B: Food Safety Magazine]` on a record holding fda.gov renders
-`[A: FDA, unverified attribution]`. Several unsupported names in one bracket
-collapse to a single marker. The tier grade goes with the outlet it was read off,
-because the grade IS the claim. It never touches a word outside a bracket: the
-FACT is not what is being disputed (an aggregator domain can carry another
-outlet's copy), only the provenance claim, which is why the marker says
-*unverified* and not *false*.
+Until then every answer without a confirmed link was suppressed. Of the 62 dropped between July and December 2026,
+30 carried proof of research, and 9 of those had 10 to 26 real search links in the unlabelled format above, which the
+parser missed. The ones read by hand looked specific and researched. The rule came from Q38195 (30 queries, no links and a made-up
+contract table). The new rule would keep that answer behind the note. The operator chose that trade on
+2026-12-21, one bad case against many good ones lost. The page readers (`read_document` and the resolution-source
+`url_context` rung) still discard an answer whose page never loaded.
 
-Tags that name a CLASS of source rather than an outlet (`[A: official]`,
-`[A: peer-reviewed journal]`, `[C: prediction platform]`) are rewritten to the same
-marker since 2026-09-24, and counted apart as `generic`. Until then they passed
-through untouched, and the prompt's own examples (`"[A: official]"`,
-`"[C: aggregator]"`) taught them: in the 2026-09-24 Q14333 smoke (run 36008672128)
-10 of Gemini's 12 tags were class descriptions, and the 2026-09-22 probe's
-old-prompt calls show 85% of tags in that style. A class tag lets the model claim
-tier A with nothing to check it against, so it is read as not following the prompt,
-which now asks for the outlet (`prompts._SOURCE_TIER_TAG_INSTRUCTION`). A name is
-generic when every identity token is in `_DESCRIPTOR_TOKENS`, a vocabulary built
-from the archive's and the probes' descriptive tags; a slash-joined tag keeps its
-named half (`[A: official / GRG]` is checked as GRG). Replayed over the archive,
-420 generic tags flip to rewritten and no named tag changes verdict
-(`scratch/attribution_named_tags_2026-09-24/`). Once tags name the outlet, Gemini
-tends to make the tag the link label (`[A: NOAA](url)`, sometimes inside one more
-bracket pair): 4 of 5 responses in the 2026-09-24 named-tag probe, about 95 of 101
-tags. Rendered as a plain label that loses its brackets (`A: NOAA [1]`) and escapes
-the check, so the formatter first rewrites a tier-tag label to the double-bracket
-form (`gemini_search._bracket_tier_tag_link_labels`), which renders `[A: NOAA] [1]`.
-A second live run with both fixes (6 responses) wrote 82 tag-as-label links and 14
-wrapped ones, all rendered as checked tags with none escaping, and produced 127 named
-tags, 0 generic, 122 backed. The 5 rewritten tags each name the originator of copy the
-model read elsewhere (AP News on pbs.org, a Nature paper on sciencedaily.com and on
-PubMed, Guinness World Records with no link of its own). Matching of named tags is biased
-hard toward KEEPING, because a false
-strip discards real provenance while a false keep merely leaves one tag standing.
-Any one of six rules credits a name: it concatenates into the domain
-(`Golf Channel` / golfchannel.com); all of its identity tokens appear in the
-domain (`The Guardian` / guardian.co.uk); the token sets intersect on a token
-that is not a class word (`LSE Blogs` / lse.ac.uk, while a shared "research" alone
-cannot credit `Research Institute of Foo` against demographic-research.org); a
-domain core sits inside the name, the sub-brand shape (`Chosunbiz` / chosun.com);
-a single-token name is a subsequence of the label (`WaPo` / washingtonpost.com:
-single-token only, since a subsequence test over a multiword name credits almost
-anything); or a domain core abbreviates the name (`Times of Central Asia` /
-timesca.com). The domain cores are every label left of the public suffix
-(`research/public_suffix.registrable_domain`), each read by its first alphanumeric
-run, less stop and class words: `nhc` and `noaa` for nhc.noaa.gov, `colostate` for
-tropical.colostate.edu, `grg` for grg-supercentenarians.org. Self-cited sources list
-full hostnames, and until 2026-09-24 only the first label counted, which read
-tropical.colostate.edu as `tropical` and stripped 9 correctly linked `Colorado
-State University` tags in the named-tag probe. A response with no renderable
-verified source label is skipped rather than blanket-marked (q44802): with no
-evidence base, a rewrite would dress our own render failure as the model's
-embellishment.
-That skip is what makes the count's ABSENCE meaningful: on a schema-v2 record an
-absent `unsupported_attributions` means the check had no evidence base or the
-record predates the change, while a recorded 0 means it ran and found nothing.
-The token is defined where the forecaster reads it: `prompts._SOURCE_PROVENANCE_LADDER`
-carries one bullet saying the tag named no outlet, or one the pipeline could not
-match against its own retrieval record, that the claim itself may still be correct, and that the
-evidence is untiered rather than low-tier. Without that, the ladder tells the model
-to weight by tier while a token it has never seen stands where the tier was.
-Per-response counts ride
-`GEMINI_UNSUPPORTED_ATTRIBUTION: question=... tagged=N unsupported=N groups=N
-labels=N generic=N` (INFO; `generic` appended 2026-09-24, emitted only when `unsupported` > 0, harvested as
-`gemini_unsupported_attribution`, and deliberately NOT alertable: the habit is the
-model's, not a bot defect) and the provider-diagnostics
-`unsupported_attributions` count (always, so a zero is a measurement); nothing
-keys on either. `labels` rides the line because the same `unsupported` count reads
-completely differently against it: q38195 named 21 outlets over ONE grounded
-domain, aft.org. `groups` is the render footprint, which sits below `unsupported`
-because of the collapse, and since 2026-09-24 also counts groups rewritten only for
-a generic tag. There is no `rewritten` or `stripped` field, because rewritten items
-are always `unsupported` plus `generic` and the check never removes a bracket
-outright. The diagnostics line carries its
-denominator, `tier_tags`, next to it, because the marker is gated on
-`unsupported`: without the denominator a response that carried no outlet-named
-tier tag at all and one whose every tag was backed both archive as
-`unsupported_attributions=0`, so a model that quietly stopped tagging would read
-as a model that tagged accurately. `tier_tags` counts outlet-named items only and
-`generic_tier_tags` the class-description items, so the two together are every
-checked tier item (both always recorded; the diagnostics line shows the nonzero
-ones).
+The provider strips old numeric citation indices, and leaves Gemini's source-tier tags (`[A: NASA]`) as written.
+From 2026-09-01 to 2026-12-21 a name check replaced tags that matched no linked domain. It was removed because most
+misses were real sources (syndicated copy, abbreviations, dates inside a tag), and no score evidence supported it.
+Gemini often makes the tag the link label (`[A: NOAA](url)`), so `_bracket_tier_tag_link_labels` keeps its brackets
+and it renders `[A: NOAA] [1]`.
 
-Measured over all 323 sections: 48 sections rewritten, 203 attributions kept, 478
-marked, 0 idempotency failures, and 0 sections where any text outside a bracket
-changed. The 70% headline reconciles with the audit's published 87% (276/318) via
-86% (590/685), which is what the audit's own matching rule gives through this
-harness's extraction (the residual gap is occurrence- versus distinct-name
-counting and the three-source union versus artifact-only), and the six keep rules
-then move 86% → 70%. All 11 fully-unsupported sections were read in context and
-all 11 are true positives; one residual arguable case is test-pinned
-(`NewsRadio WFLA` against a grounded iheart.com, 2 of 681: Google reported only
-the parent domain, and no general rule recovers a subdomain the SDK never sent);
-and the deliberate false-KEEP exposure is enumerated at 20 occurrences across 10
-distinct names (2.9%), all short acronyms or shared tokens. Rules, counts, both
-review sets and the similarity screen behind the false-strip review:
-`scratch/next_season_bundle_2026-09/item4_attribution_check/VALIDATION.md`; the 87%
-receipt is `scratch/residual_2026-08-31/gemini_search_audit/cutB_pattern.md` §3.2.
+`GEMINI_SELF_CITATION` records the link counts of every answer. The provider details carry `verified_links` and
+`unchecked_links` for every kept answer, so `verified_links=0` marks one kept behind the note.
 
 This provider uses the operator's personal `GOOGLE_API_KEY` (a paid-tier Google
 AI Studio key). There is no Metaculus-donated key on the google-genai side: the
@@ -785,21 +611,24 @@ binding constraint: a perfect ranker over the pool that already exists reaches
 Four stages per question:
 
 1. **Catalogue prefetch**, concurrent with a **query author**. Kalshi's complete
-   open-events catalogue (~10k open events, streamed from `/events`) is paginated
+   open-events catalogue (about 15.2k events on 2026-10-17, streamed from `/events`) is paginated
    (`KALSHI_CATALOGUE_WALL_TIMEOUT`,
    `KALSHI_PREFETCH_MAX_PAGES`, `KALSHI_PAGE_SLEEP_S` between pages) and projected
    down as each page streams in, tiered so that only the fields read across an
    event's nested markets are kept past the first one. It is cached for
-   `KALSHI_CACHE_TTL_S` only if it **completed**: a pull cut short by a 429, the wall
-   or a runaway bound still serves the question that paid for it, but pinning that
-   partial list would let one blip on the first question starve the whole run. Both
-   catalogues are pulled SINGLE-FLIGHT, one pull per cache key at a time: the TTL
+   `KALSHI_CACHE_TTL_S` only if it **completed**: a partial pull serves callers already
+   sharing its single-flight fetch, but is not cached. A later question after that pull
+   finishes starts or joins a new fetch. Both catalogues use SINGLE-FLIGHT, one pull per
+   cache key at a time: the TTL
    check cannot see a pull that has started and not finished, so a run's concurrent
    questions used to open one whole pagination each against the same venue and be
    rate-limited for it. Callers arriving while a pull is in flight await that pull and
-   share its outcome, a failure included, since re-asking a rate limiter from three
-   more questions is a second violation rather than a retry. One lost pull therefore
+   share its outcome, a failure included, since the pull has already retried inside its
+   wall and three more questions re-asking would only add load. One lost pull therefore
    bumps `kalshi_catalogue_fetch_failures` once rather than once per waiting question.
+   A Kalshi 429 is not a failure: the pull waits for as long as the response's own
+   `x-ratelimit-*` headers say, and only its wall ends that (docs/constants.md
+   "KALSHI_PAGE_SLEEP_S").
    The catalogue is read from `api.elections.kalshi.com`, while Kalshi's current docs name
    `external-api.kalshi.com`. A read-only check on 2026-09-09 found no drift: both hosts
    returned byte-identical payloads for the same market and event endpoints and both
@@ -889,7 +718,7 @@ Four stages per question:
    guard on a claim a long-closed market cannot make rather than as a measured fix: only 9
    archived rows are graded `same_quantity_same_date` at all, and q45163's own offender was
    graded one tier below that. Whether to demote that tier too (the dossier's own
-   recommendation, `driver_or_consequence`) is an open operator decision in FUTURE.md,
+   recommendation, `driver_or_consequence`) is an open operator decision (backlog task-12 "Widen the market staleness tier cap"),
    because that tier changes how the forecaster prompt weights the row. An actual
    demotion logs `MARKET_TIER_CAPPED: question=... rows=... capped=venue@rank` at
    INFO, only on a real cap, harvested as `market_tier_capped`.
@@ -1092,6 +921,28 @@ The research section header is `## Prediction Market Snapshot`, and the prompts
 import it from `prompts.py` as `MARKET_SNAPSHOT_SECTION_HEADER` to decide whether to
 render their market-reading rules at all.
 
+#### Market metadata
+
+The `metadata` cell gives the facts a forecaster needs to judge how far to trust a price, as labelled
+tokens with unavailable ones omitted (a lone `-` means none): `v24` 24-hour volume, `liq` liquidity
+(Polymarket only), `bt` Manifold bettors, `trd` time since the last trade, `upd` time since the last
+update (shown only when no trade time exists, because an update is not necessarily a trade), and `1d` /
+`1w` price changes in percentage points, or `prev` on Kalshi. Volumes are approximately USD; Kalshi's
+24-hour and lifetime contract counts are converted with the quote midpoint or last trade. Kalshi's
+`prev` compares the last trade with `previous_price_dollars`, whose window its API documentation does
+not specify, so it is not labelled a day change; Polymarket's day change is documented as 24 hours and
+its week change and Manifold's day/week windows are not documented. Manifold's `totalLiquidity` is past
+subsidy rather than current depth and is not shown. PredictIt supplies no volume, and its contract bid
+and ask render as the quoted range beside the last price. The legend tells forecasters that a stale
+last trade or a wide bid-ask range makes a price less reliable and that a large recent move often
+means news. Ages are measured against the snapshot's forecast time.
+
+Labelled tokens cost characters, so the worst-case render test (`test_market_metadata.py`) fills each
+venue's real field set at maximal values rather than every field at once, which no venue produces, and
+still has to fit `MARKET_SNAPSHOT_MAXED_RENDER_CHAR_BUDGET`. Replaying 419 archived snapshots, the
+column dropped no market or outcome row and raised the largest snapshot from 8,450 to about 9,400
+characters. The budget guards the published comment's research section, not the forecasters' prompt.
+
 #### Liquidity tiers
 
 `liquidity_label_from_fields` (`market_retrieval/types.py`) labels every row and sub-row. On the
@@ -1163,6 +1014,9 @@ call, six questions citing one host each held their own semaphore and hit it six
 at once). Content is extracted with trafilatura (HTML), or read raw (JSON / text /
 CSV). A PDF is read locally with pypdf and rendered as a passage digest (below);
 anything else is left unread as `unsupported_type`.
+When a server labels a `.csv` or `.tsv` response `application/octet-stream` or
+`binary/octet-stream`, the final URL suffix routes it through the existing raw-text parser.
+Other octet-stream responses keep their existing content-type classification.
 
 **Which extraction publishes** is a policy, not a flag (`_extract_page_text`,
 calibrated 2026-09-03 on 118 re-fetched bodies with five extractor variants run on identical
@@ -1360,7 +1214,7 @@ and the 5 s DOM-read bound, reserved so a goto that runs its budget out can stil
 plus `RENDER_EXIT_RESERVE_MS` (3 s, described below), 15 s in all, so a render admitted with 12 to
 15 s of wall left declines at the gates with a `wall_budget` skip rather than launching. That band
 is deliberate: raising the floor to 15 s would make the pre-gate check truthful at the cost of the
-band's reach, and the call is the operator's (FUTURE.md item 5). The rendered DOM re-enters
+band's reach, and the call is the operator's (backlog task-14 "The 45 s resolution-source wall discards pages that already succeeded"). The rendered DOM re-enters
 `_classify_html_body`, so a rescued page gets the same chart read, ARIA rewrite, floors and
 disclosure leads as a directly-fetched one, and can still be withheld. A transport that declines
 (Playwright missing or broken, a host that will not pin to a public IP, or a browser error) is
@@ -1492,7 +1346,7 @@ by whichever of the question's concurrently fetched URLs reaches the gate first,
 can take both slots ahead of a `blocked` page, whose Google-egress advantage is the rung's whole
 reason to exist. `docs/operations.md` prices both against the calibration census. Zero successful
 retrievals DISCARDS the text under the new terminal status `ungrounded`, the same floor
-`gemini_search` and v2's `read_document` apply: Gemini answers fluently out of parametric memory
+v2's `read_document` applies: Gemini answers fluently out of parametric memory
 when every
 retrieval failed, and a fluent unsourced answer under the primary-grading-evidence caption is
 the Q38195 failure with a forecaster-facing blast radius. A read whose answer opens with the
@@ -1847,6 +1701,22 @@ the series' own past. The Phase-A offline replay found CV-gated model picks beat
 out-of-sample only 43% of the time, while the naive empirical band was sharper and
 better tail-calibrated, so this ships the naive band on purpose.
 
+Maximum questions use a window from the title or resolution criteria that ends within a
+week before scheduled resolution: a dated range such as `(Dec 7 - Dec 18)` first, then a
+named month, quarter or year ("in December 2026", "Q4 2026", "in 2026", "this year").
+Before the window opens, each historical window skips the latest observation and the
+trading days still to come before the window, then takes the maximum over the window's
+length. After it opens, the observed maximum is a lower bound and the band covers the
+remaining days. An all-time maximum uses the maximum of fetched history as a lower bound. A
+maximum question whose window cannot be established gets no section, because a band
+without the realized floor can sit below a maximum already observed. A window that ends on
+the fetch date is still open, since that day's bar may still be trading. Trading-day
+horizons count weekdays and do not account for exchange holidays.
+
+Relative-return spreads require a known window. They use adjusted closes and simple returns
+from the last trading day before the window, in percentage points. Once the window starts,
+the band compounds historical remaining-period returns onto each leg's realized return.
+
 It is the *first* backtest-safe research provider: instead of hard-disabling under
 benchmarking, it pins `as_of` to the question's `open_time` and fetches
 point-in-time up to that date (ALFRED vintages for revising macro series), so the
@@ -1926,9 +1796,10 @@ digest, as agreed") was a cheap model reading the page, a literal grounding chec
 hallucination guard, and BM25 demoted to pre-filter and fallback.
 
 **What one call does.** `digest_page(text, query, budget_seconds=...)` returns a `PageDigest`
-(`passages`, `passages_returned`, `passages_grounded`, `fallback_used`, `method`). The page's
-opening window (`DOCUMENT_DIGEST_WINDOW_CHARS`, cut on a word boundary) always leads the passages,
-so a reader still sees what the page is. The BM25 ranking of the page (`document_text.select_passages`)
+(`passages`, `passages_returned`, `passages_grounded`, `fallback_used`, `method`, `outcome`,
+`scope`, `evidence_passages`). When selected passages exist, the page's opening window
+(`DOCUMENT_DIGEST_WINDOW_CHARS`, cut on a word boundary) leads them, so a reader still sees what
+the page is. A valid empty answer has no opening and no BM25 candidates. The BM25 ranking of the page (`document_text.select_passages`)
 and the page's normalisation run first, in one `asyncio.to_thread` hop like the two existing callers
 of that ranker, and the hop's elapsed time is charged against the caller's budget. A page over
 `PAGE_DIGEST_PREFILTER_MAX_CHARS` reaches the model as its best BM25 windows for the query in page
@@ -1945,11 +1816,10 @@ driver's ask.
 
 **The grounding check is literal.** A returned passage is accepted only when it is a substring of
 the page text after whitespace and quote-glyph normalisation (every run of whitespace collapsed to
-one space and every straight, curly or backtick quote deleted, on both sides; the glyph rule is the
-one `agentic/provenance.py` learned when a curly quote retyped straight hid a verbatim copy). The
-passage a reader sees is the model's own text, so a copied table keeps its rows. A passage that fails
-is dropped and counted; a repeat of an accepted passage, or one already inside the opening window,
-is dropped but still counts as grounded. `passages_returned` minus `passages_grounded` is therefore
+one space and every straight, curly or backtick quote deleted, on both sides; this handles quotations retyped with different glyphs). The
+passage a reader sees is the exact source slice, so citations point to text that appears verbatim in
+the read. A passage that fails is dropped and counted; a repeat of an accepted passage, or one
+already inside the opening window, is dropped but still counts as grounded. `passages_returned` minus `passages_grounded` is therefore
 the model's fabrication count for that page. At most `DOCUMENT_DIGEST_TOP_K` accepted passages are
 served after the opening, the same bound as the BM25 path, so the two mechanisms hand a caller the
 same order of text.
@@ -1959,10 +1829,15 @@ already computed are served with `fallback_used=True` and `method="bm25"` when t
 of the expected failures (the `asyncio.wait_for` timeout; any `openai.APIError`, which is the root
 of every litellm provider and API error; a pydantic `ValidationError` on an off-schema answer; or
 the bare `RuntimeError` forecasting-tools raises for an empty completion, recognised by
-`llm_retry.is_zero_output_failure` and the repo's most-seen zero-output failure), when nothing the
-model returned survives grounding, when the page is empty, or when the remaining wall is too short
-to try. Each of those paths logs one `PAGE_DIGEST` line naming its reason, which is the only place a
-skipped call is told from a failed one (the marker's three counters read the same). An answer whose
+`llm_retry.is_zero_output_failure` and the repo's most-seen zero-output failure), when the model
+returns passages but none survive grounding, or when the remaining wall is too short to try. Each
+of those paths logs one `PAGE_DIGEST` line naming its reason. A valid empty extractor list is an
+explicit no-match and does not trigger the fallback; an empty page returns `empty_page` without
+candidate text. `outcome` records `answered`, `valid_empty`, `ungrounded`, `malformed`, `api_error`,
+`timeout`, `empty_completion`, `insufficient_budget`, or `empty_page`. `scope` is `full_page` when
+the model read the page and `prefiltered_windows` when a longer page was represented by BM25-selected
+windows. These values travel with the counters on the `RESOLUTION_SOURCE_FETCH` marker, so a caller
+can distinguish a supported no-answer from a failed or partial read. An answer whose
 grounded passages all lie inside the opening window is a success, not a fallback: the opening alone
 is served with `fallback_used=False`. Any other exception propagates. The call is bounded by
 `min(PAGE_DIGEST_EXTRACTOR_TIMEOUT_S, budget_seconds - elapsed - PAGE_DIGEST_WALL_MARGIN_S)`,
@@ -1971,13 +1846,20 @@ where `elapsed` is the BM25 hop's own time, and is not attempted below
 never lets a fetch overrun it. There is no retry: the fallback is the retry, and a second paid
 attempt cannot fit inside the wall. Receipts for every constant: docs/constants.md "Page digest".
 
+`run_cache.memoized_digest` shares an in-flight or completed outcome by source URL, source-text
+digest, exact query, and digest function, so the resolution reader and `read_document` do not spend
+twice on the same read. It keeps valid empty answers and other completed outcomes, but leaves API
+errors, timeouts, empty completions, and insufficient-budget skips retryable; cancelling the last
+waiter also cancels the shared call.
+
 **Billing and telemetry.** Every call is tagged `role=page_digest_extractor`, so it lands on the
 `CREDIT_ROLE_SPEND` ledger beside the other support roles: on a Metaculus run the donated key with
 the personal fallback, on a Mantic run the personal key only, by the same rule as every
 `openrouter/openai/` slug (docs/operations.md "API keys"). The module emits no marker. The
-`PageDigest` carries the three counters (`passages_returned`, `passages_grounded`,
-`fallback_used`) for the callers to append to their `RESOLUTION_SOURCE_FETCH` line as optional tail
-fields (docs/telemetry_markers.md "RESOLUTION_SOURCE_FETCH").
+`PageDigest` carries the counters and outcome/scope fields for the callers to append to their
+`RESOLUTION_SOURCE_FETCH` line as optional tail fields (docs/telemetry_markers.md
+"RESOLUTION_SOURCE_FETCH"). Its `evidence_passages` keep exact source spans, URL and retrieval method
+together for local passage selection. The researcher can use any result in its report.
 
 **One known seam.** forecasting-tools trips a bare `assert isinstance(answer, str)` when a
 completion's content is `None` (the shape a reasoning model produces when it spends its whole
@@ -1985,9 +1867,14 @@ budget on reasoning tokens). That `AssertionError` is not caught here, because c
 also swallow the four unrelated invariant asserts in the same forecasting-tools method, so a
 `None`-content completion propagates to the caller rather than degrading to BM25. If the ladder's
 seat wants that shape degraded, the fix is a typed exception upstream or the seat's own boundary,
-not a broader catch here.
+not a broader catch here. Since 0.3.x forecasting-tools would return the reasoning text as the answer
+instead; `MultimodalLlm._answer_from_reasoning_content` turns that off for every client the bot builds.
 
 ### Known-API registry (`research/known_api/`; wired into the ladder and gap-fill)
+
+FRED and Yahoo tool calls retain the cleaned requested series as a workspace CSV, separately from
+the bounded display. The CSV retains at most `KNOWN_API_CSV_MAX_ROWS` observations, newest first by retention. First-pass
+resolution-source files retained in the fetch cache are mounted for the research loop.
 
 A URL whose host the registry recognises is answered by that host's public API rather than
 fetched as a web page: no LLM, no paid key, the same client code the research providers already
@@ -2031,11 +1918,12 @@ failure is `error` naming the exception class.
   current-vintage only.
 - `yahoo_history` reads one symbol's adjusted price history through `ts_fetch.fetch_series`
   (yfinance), column in Close/High/Low/Open.
-- `market_snapshot` reads a venue plus market: Kalshi by ticker through the event endpoint falling
-  to the market endpoint, Kalshi free text over a supplied catalogue with zero new requests,
-  Polymarket and Manifold search, and PredictIt from a supplied cached dump; it renders through
-  the prediction-market snapshot renderer. The gap-fill binding supplies neither optional cache,
-  so free-text Kalshi and PredictIt reads decline unless a caller provides those resources.
+- `market_snapshot` looks up Kalshi tickers through the event and market endpoints, searches
+  Polymarket and Manifold, and can read a supplied Kalshi catalogue or PredictIt dump. The
+  research loop supplies neither cache, so free-text Kalshi and PredictIt reads decline.
+  The initial briefing uses short rule excerpts. An explicit lookup includes all rules
+  retrieved from the venue. If the response exceeds the tool limit, the researcher can read
+  the complete snapshot in Python using the local file listed in the result.
 - `edgar` reads a translated EDGAR URL, and declines (returns `None`, so the ladder falls through
   to the page fetch) when `SEC_EDGAR_CONTACT_EMAIL` is unset; a company page renders its filings
   table and an Archives document its extracted text.
@@ -2067,245 +1955,14 @@ so the fetcher's skip, the provider's extraction and the rung-0 translation cann
 what counts as a FRED, Yahoo or Kalshi URL. The provider now reads ids out of the `fredgraph`
 CSV/XLS and the `query1` chart endpoint, and the fetcher's skip accepts the regional Yahoo hosts.
 
-## Gap-fill (two passes, both concurrent, both on in prod)
+## Agentic research loop
 
-After the primary + add-on bundle is assembled, two independent gap-fill passes
-run **concurrently** in one `asyncio.gather` inside `run_research`
-(`research/orchestrator.py`), so the research-phase wall-clock is `max(v1, v2)`,
-not the sum. Each runs inside its
-own try/except so a defect in one can never zero the other's output. Both consume
-the pre-gap-fill bundle, which means the v2 driver's brief does not see v1's
-addendum; v2's section appends after v1's.
-
-### v1: targeted gap-fill (`research/targeted.py` `run_gap_fill_pass`)
-
-Three stages, gated by `GAP_FILL_ENABLED` (and skipped when the first-pass bundle is
-shorter than `GAP_FILL_MIN_RESEARCH_CHARS`, or when the question's close-derived time
-budget drops it: the fast path, or a research phase that ran out of budget):
-
-1. A non-grounded OpenRouter analyzer LLM (`GAP_FILL_ANALYZER_MODEL`, low effort)
-   reads the first-pass research and emits a JSON list of up to `GAP_FILL_MAX_GAPS`
-   factual gaps, ranked by decision-relevance, so the trailing slot holds the least
-   forecast-moving gap. Since 2026-09-09 each gap carries three grades the code reads:
-   `answerable_now`, `already_in_first_pass` and `same_need_as` (the prompt's
-   `GRADE EVERY GAP` clause, `docs/prompts.md` "Research-side prompt rules"). The parser
-   keeps one slot per listed item, so a malformed item (not an object, or no gap text)
-   becomes an empty slot rather than shifting every later `same_need_as` pointer.
-2. `triage_gaps` drops the gaps whose grades fail, dedupes restatements, and caps the
-   survivors at `GAP_FILL_MAX_GAPS`, all before any resolver call; the
-   `GAP_FILL_V1_TRIAGE` marker records the counts. The rules, the decisions behind them
-   and the receipts are in "v1 triage" below.
-3. Each survivor is resolved by a parallel OpenAI native web search
-   (`GAP_FILL_RESOLVER_MODEL` at `GAP_FILL_RESOLVER_REASONING_EFFORT`, via
-   OpenRouter on the donated key), briefed with the gap, the suggested query, the
-   question title, and since 2026-09-09 the resolution criteria and fine print, so a
-   "which figure resolves this" gap is answered against the criteria rather than the
-   title (receipt q44267, `docs/prompts.md` "Research-side prompt rules").
-   Because the searches run in parallel, latency is the slowest call, not the sum.
-   The addendum numbers the survivors `### Gap 1..K` in analyzer order, and that index
-   is the index into the raw record's `gaps` and `results`; a dropped gap's analyzer
-   position is in the record's `dropped` list.
-
-The resolver migrated off direct-Google grounding on 2026-06-25, which is why
-`GOOGLE_API_KEY` is no longer required for gap-fill, and its model went sol → terra on
-2026-07-20: terra was preferred-or-within-noise in all three 2026-07 blind role audits
-at ~40-50% lower cost, which matters here because these searches are the single biggest
-research line item at ~44% of spend. The whole pass never raises
-(it returns `""` on any error) and appends its results under
-`## Targeted Gap-Fill (second pass)`.
-
-### v1 triage: the grade filter (`research/targeted.py` `triage_gaps`)
-
-The lean-out of gap-fill v1 shipped 2026-09-09 on an operator ruling: lean by GRADE, in code, never
-by position, with no second LLM pass and the cap left at 4. The 2026-09-09 cost pass found that
-about a third of v1's resolver calls, roughly $0.21 of its $0.71 a question, bought nothing on the
-archive: future-dated asks were 18% of gaps and a third of gap-one slots, 47% of the forced
-current-reading gaps came back with a reading the first pass already carried with its date, and one
-question in three carried a paraphrase pair, usually gap 2 restating gap 1. A positional cap of 2
-would have saved more ($0.30) but dropped the useful gap on 4 of 6 traced questions, because the
-analyzer's ranking is unreliable (`scratch/cost_pass_2026-09-09/v1_gap_redundancy/REDUNDANCY.md`,
-`scratch/cost_pass_2026-09-09/v1_vs_v2/TRACES_SYNTHESIS.md`).
-
-The analyzer grades every gap on three fields, and `triage_gaps` applies them in this order, one
-reason per gap so the marker's counts partition the list:
-
-1. **Grades.** `answerable_now` false (the gap can only be answered by an observation not yet
-   made or a result not yet published; the prompt carries no run date, so the grade is defined
-   by whether the observation exists, not by a date) drops the gap as `not_answerable`;
-   `already_in_first_pass` true (the first pass already states the value or fact with its date)
-   drops it as `in_first_pass`. These are the two discipline rules the ANSWERABLE NOW block
-   already stated, made checkable.
-2. **Dedupe.** `same_need_as` is the 1-based position of an earlier gap in the same list that the
-   same fact from the same source would answer, else null. It is followed to the NEED it names, the
-   root of its pointer chain, not to the literal gap: a restatement of a need that a kept gap is
-   searching, or that the first pass already answers, is dropped as `same_need`; a restatement of
-   a need nobody covers, because its earlier phrasing was future-dated or ungraded, becomes the
-   need's carrier and is kept, and every later restatement of that need, whether it points at the
-   carrier or at the original phrasing, is dropped. So gap 3 restating gap 2 restating gap 1
-   collapses onto gap 1; a future-dated gap 1 with two present-tense rewordings as gaps 2 and 3
-   keeps gap 2 only; a first-pass-answered gap 1 and its rewording as gap 2 keeps neither, whatever
-   gap 2's own `already_in_first_pass` says.
-3. **Schema drift fails shut.** Only the two booleans are required. A gap missing either of them, or
-   carrying a string where a boolean belongs, or pointing at itself, forward, at zero or with a
-   non-integer, or sitting in an empty slot, is dropped as `schema`, never read as passing: a grade
-   that defaulted to passing would spend exactly the money the grade exists to save. An ABSENT
-   `same_need_as` key still reads as null for compatibility with archived outputs. New analyzer
-   calls enforce all six fields with strict JSON Schema and `provider.require_parameters=true`;
-   providers must support the schema rather than silently dropping it. A `same_need_as` the analyzer
-   did type is still validated. An
-   analyzer that ignores the schema wholesale shows up as `dropped_schema=listed` on every question,
-   and the marker line is emitted at WARNING in exactly that case (the same level as
-   `GAP_FILL_ANALYZER_FAILED`, because v1 has gone dark while the analyzer still bills), while a
-   question whose gaps all fail on legitimate grades stays at INFO, because that is the filter
-   working. Any schema drop reports a v1 failure, including partial schema drift. The forecast
-   proceeds using successful research, then the run exits 1 through its degradation accounting.
-   A valid empty list or gaps dropped solely on legitimate grades do not count as failures.
-4. **The cap last.** `GAP_FILL_MAX_GAPS` applies to the survivors, so a dropped gap never displaces
-   a kept one; a survivor past the cap is dropped as `over_cap`. The analyzer is still asked for at
-   most that many, so this binds only when it over-lists.
-
-Three records make the filter measurable after the GitHub Actions logs expire. The
-`GAP_FILL_V1_TRIAGE` marker (`docs/telemetry_markers.md`) carries `listed`, `kept` and a count per
-reason, and is emitted for every question whose analyzer answered, so `listed=0` means the analyzer
-answered and produced no parsable gaps (an unparseable reply lands there too, traced only by the
-`GapFill: could not parse analyzer JSON` warning in the run log) and a dead analyzer stays
-`GAP_FILL_ANALYZER_FAILED` alone. One INFO line per dropped gap
-(`GapFill: dropped gap #<position> reason=<reason> same_need_as=<pointer>: <text>`) makes a run log
-readable by eye. And the raw research record (`provider="gap_fill"`) carries the dropped gaps under
-`dropped`, each with its analyzer `position` and `reason`, beside the kept `gaps` and their
-`results`; that list is the precision check on the analyzer's grading (are the dropped gaps really
-junk?) for the next redundancy audit. Since 2026-09-09 that record is written whenever the analyzer
-answered, including the zero-gap and all-dropped cases (where `gaps` is empty), so a presence or
-provider-mix count off the raw archive must filter on a non-empty `gaps`, with 2026-09-09 as the
-era boundary; before it, a question with no searched gap wrote no record. The saving itself is
-confirmed only by a paid run, which is the operator's call.
-
-### v1 implementation notes (`research/targeted.py`)
-
-The prose below was carried as comment blocks inside `metaculus_bot/research/targeted.py` until
-2026-09-09, when the AST smell scanner's comment rules were applied to that module. Each block left
-one line of why in the code plus a pointer to this section, and the entries here are in file order,
-each naming the function it came from. No executable code changed in that pass.
-
-**`_GAP_FILL_SOFT_FAIL_EXCEPTIONS` (module level).** The tuple is `(Exception,)`, and the breadth is
-deliberate. It names the exceptions that trigger a soft-fail, meaning a `""` return, out of
-`run_gap_fill_pass`. Failures return the surviving research and notify `on_error` once per pass,
-so publishing can finish before the run exits 1. Listing specific exception classes was tractable while both stages
-ran on google-genai. After the 2026-05-20 migration of the analyzer to OpenRouter and litellm it is
-not, because the analyzer can now raise `litellm.APIError`, `openai.AuthenticationError`,
-`anthropic.RateLimitError` and more. Catching `Exception` is what matches the stated policy, and it
-keeps the catch in one place. `CancelledError` still propagates, because it inherits from
-`BaseException` rather than from `Exception`.
-
-**`extract_disagreement_crux`: the retry around the analyzer call.** The call goes through
-`invoke_with_broad_retry`, a broad retry gated at 30 seconds, because `DISAGREEMENT_ANALYZER_LLM` is
-configured `allowed_tries=1` in `llm_configs.py`. The retry recovers a fast blip or an empty response
-while obeying the universal "no retry after 30 s" deadline rule. Its `wall_timeout` mirrors the
-`CRUX_SOFT_DEADLINE` `asyncio.wait_for` that the `forecaster.py` call site (around line 697) already
-applies.
-
-**`run_targeted_search`: the wall-clock backstop, and the crux preview in the log line.** The
-backstop is now owned by `invoke_with_transient_retry`, and it shares `NATIVE_SEARCH_WALL_TIMEOUT`
-with the `native_search` research provider because both call the same LLM configuration through
-`build_native_search_llm`. The 2026-05-20 OpenRouter whitespace-drip incident defeated litellm's
-per-HTTP-request timeout, so the wall timeout is the hard cap regardless of what upstream does. The
-transient-retry wrapper additionally recovers from instant aiohttp blips (litellm issue #14895) on
-this `allowed_tries=1` LLM, and its elapsed gate means it never retries a slow stall. The INFO line
-above the call previews the crux with `crux[:100]`, which truncates a string for display and reduces
-no data; that slice carries a `HARNESS-SCAN-EXEMPT-subsampling` pragma for the scanner, held on the
-flagged line by a `# fmt: skip` (see the note at the end of this section).
-
-**`_parse_gap_list`: choosing an extractor, and the raw preview in the warning.** Fenced blocks are
-preferred, through the canonical extractor in `structured_output_schema`, and the fallback is a
-string-literal-aware balanced-brace scan for unfenced payloads with trailing commentary. Both helpers
-live in one module so the brace scanner is fixed in one place. Invalid JSON, an empty response, or a
-missing/non-list `gaps` field raises `ValueError`; only an explicit empty list means no gaps. The parse-failure warning previews the
-analyzer response with `raw[:200]`, another display truncation carrying the same pragma and the same
-`# fmt: skip`.
-
-**`_run_analyzer`: `temperature=None`.** Passing `None` defers reasoning models to the provider
-defaults. It is redundant on forecasting-tools 0.2.92, where the `GeneralLlm` constructor default is
-already `None`, and no `top_p` is set.
-
-**`_run_analyzer`: passing the multiple-choice ballot.** `options` is the multiple-choice ballot and
-is `None` on every other question type. A "no coverage of candidate X" gap is only findable when the
-analyzer knows the candidates (receipt q44952).
-
-**`_run_analyzer`: the wall-clock backstop.** Also owned by `invoke_with_transient_retry`, and given
-slight headroom over the litellm per-request timeout, 135 seconds against 120, so the cleaner
-per-request error fires first when it can. That mirrors `NATIVE_SEARCH_WALL_TIMEOUT` against
-`NATIVE_SEARCH_TIMEOUT`. The wrapper recovers from instant aiohttp blips (litellm issue #14895) on
-this `allowed_tries=1` LLM without retrying a slow stall, which the elapsed gate prevents.
-
-**`_resolve_single_gap`: the wall-clock backstop.** The same `NATIVE_SEARCH_WALL_TIMEOUT` wall, shared
-with the `native_search` provider and the targeted search because all three build the same
-`build_native_search_llm` configuration. The wall timeout is the hard cap regardless of upstream
-whitespace-drip behavior (the 2026-05-20 incident), and the transient-retry wrapper again recovers
-instant aiohttp blips (litellm issue #14895) on an `allowed_tries=1` LLM without retrying a slow stall
-(elapsed gate).
-
-**`run_gap_fill_pass`: the `GAP_FILL_ANALYZER_FAILED` marker.** The warning is a greppable marker
-rather than plain prose because the analyzer gates the entire pass: its death silently zeroes one of
-the largest research spend lines and looks identical to a question that legitimately had no gaps.
-Gap-fill is not one of the orchestrator's `_run_one` providers, so it has no `ProviderResult` and no
-`lost=` token to render, and a `record_provider_detail` entry under a `gap_fill` key would never be
-drained, which was verified, and would just accumulate in the registry. The run-log marker is the
-seam that exists for it, and its spec lives in `scripts/telemetry/markers.py`.
-
-**`run_gap_fill_pass`: the `await asyncio.sleep(0)` on the analyzer-failed path.** A soft-fail there
-is already an async no-op, so the sleep gives the scheduler a checkpoint and satisfies flake8-async's
-ASYNC910 on every path. The no-gaps and all-dropped paths need none: they fall through the
-`asyncio.gather` over an empty task list.
-
-**`run_gap_fill_pass`: `return_exceptions=True` on the gather.** It captures per-gap failures so one
-SDK error cannot take the whole addendum down.
-
-**`run_gap_fill_pass`: the raw-research record.** It stores the raw per-gap search results alongside
-the gaps the resolver searched (`gaps`, aligned with `results` and with the addendum's `Gap N` index)
-and, since 2026-09-09, the gaps triage dropped (`dropped`, each with its analyzer position and reason);
-it is written whenever the analyzer answered, empty `gaps` included (see "v1 triage" for the
-presence-count consequence), and exceptions serialize to their `str` through the logger's encoder.
-
-**The two `# fmt: skip` directives.** Both log lines carry `# fmt: skip` ahead of the
-`HARNESS-SCAN-EXEMPT-subsampling` pragma, and the directive is load-bearing rather than cosmetic. The
-scanner honors a pragma only on the lines the flagged expression itself spans, and without the
-directive Ruff would split the `logger` call across lines and move the trailing comment onto the
-closing parenthesis, at which point the finding returns and the tag reads as stale. Do not drop
-either directive without moving the pragma onto the line that holds the slice.
-
-### v2: agentic gap-fill (`research/agentic_gap_fill.py` `run_gap_fill_v2`)
-
-A bounded agentic tool loop, living in `metaculus_bot/research/agentic/` behind the
-seam `research/agentic_gap_fill.py` `run_gap_fill_v2`, run by a driver LLM
-(`GAP_FILL_V2_DRIVER_MODEL` at
-`GAP_FILL_V2_DRIVER_EFFORT`, both picked by the 2026-07-17 blind driver eval:
-`scratch/driver_replay_2026-07-17/blind_judge_report.md`), gated by
-`GAP_FILL_V2_ENABLED`. It has been on in every bot workflow since 2026-07-21T17:07Z
-(`b4e9df0`), with v1 left on alongside for an overlap window.
-
-The driver is briefed with the forecaster prompt template, privately
-dry-runs a forecast to find fill/verify targets, then iterates over
-four tools (`research/agentic/tools.py`): `search_news` (AskNews, through the same
-rate gate as the primary provider), `search_web` (Exa direct), `fetch` (an
-auto-escalating ladder: plain → local PDF extraction → headless Chromium →
-`read_document`), and `read_document` (acquisition-first: the free rungs, then
-`GAP_FILL_V2_READER_MODEL` via Gemini url_context). Two of those rungs are transports shared
-with the Tier-1 resolution-source ladder rather than copies of it: the Chromium render
-(`research/rendered_fetch.py`, called by the shared `fetch_ladder.rungs._rendered_rung`) and the
-url_context read
-(`research/url_context_reader.py`, with the `Google-Extended` pre-check in
-`research/robots_policy.py`, moved out of `research/agentic/` when the second caller arrived).
-It runs under a wall deadline
-(`GAP_FILL_V2_WALL_DEADLINE`) and a tool-call budget
-(`GAP_FILL_V2_MAX_TOOL_CALLS`), producing anytime output, and soft-fails to `""` at
-every boundary. It appends a detached
-citation-only findings artifact under `## Agentic Research Findings`, leading with a
-`### ⚠ Corrections to the briefing` priority block; a ghost forecast is logged for
-telemetry only (the `GHOST_FORECAST` marker) and never published. Like the other
-leakage-sensitive providers,
-it is benchmarking-guarded off (`is_benchmarking=True` returns `""`). See
-`docs/agentic_gap_fill.md` for the full
-tool loop, escalation ladder, telemetry, and design rationale.
+Gap-fill v1 was removed under backlog decision-43. The current loop runs Opus 5.6
+at high effort, with a bounded tool budget and wall deadline. Its tools include
+Python execution (`run_python`) so it can compute from retrieved data. The loop
+adds a findings section to the research bundle and returns the conversation for
+Opus to continue into its forecast. Astra and Sol receive the bundle plus the
+peer transcript. See `docs/agentic_gap_fill.md` for loop and tool details.
 
 ## Diagnostics and persistence
 
@@ -2321,8 +1978,8 @@ A provider's `details` dict carries two conventions, and they answer different
 questions. `details["sources"]` is the per-source outcome map, rendered into the
 `lost=` suffix. `details["counts"]` (`provider_diagnostics._counts_suffix`) is the
 second: an ordered `{name: number}` map of provider-INTERNAL quantities that are
-neither a source outcome nor a failure: Gemini's `tier_tags` / `generic_tier_tags` /
-`unsupported_attributions`, financial-data's `fx_identifiers_empty`, and the
+neither a source outcome nor a failure: Gemini's `verified_links` /
+`unchecked_links`, financial-data's `fx_identifiers_empty`, and the
 resolution-source rung counts. **A zero renders nothing**, so every healthy provider's
 `## Provider Diagnostics` line stays byte-identical to what it was before the map
 existed, while `asdict` keeps the zero in the schema-v2 archive, which is exactly what
@@ -2353,14 +2010,13 @@ All six bot workflows
 | `PREDICTION_MARKETS_ENABLED` | prediction-market snapshot |
 | `RESOLUTION_SOURCE_ENABLED` | resolution-source fetcher |
 | `TS_ANCHOR_ENABLED` | time-series anchor (text; chart off) |
-| `GAP_FILL_ENABLED` | v1 targeted gap-fill |
-| `GAP_FILL_V2_ENABLED` | v2 agentic gap-fill |
+| `GAP_FILL_V2_ENABLED` | agentic research loop |
 
 So in production the active research stack is: AskNews (primary, summarized) +
 OpenAI native search + Gemini grounded search + financial data (when classified
 financial) + prediction-market snapshot + Tier-1 resolution-source fetcher +
 time-series
-anchor + both gap-fill passes. Env flags, models, and timeouts live in
+anchor + agentic research loop. Env flags, models, and timeouts live in
 `metaculus_bot/constants.py`; provider models route through the shared
 donated-then-personal OpenRouter fallback (`fallback_openrouter.py`), except
 Gemini grounded search, which uses the personal Google key directly. The Mantic workflow
@@ -2369,7 +2025,7 @@ personal key (`docs/operations.md` "Mantic").
 
 All of that is subject to the question's close-derived time budget: a question on the
 fast path runs the primary plus the cheap hard-capped providers only, with the slow
-optional search providers dropped and BOTH gap-fill passes skipped. The resolution-source
+optional search providers dropped and the agentic research loop skipped. The resolution-source
 fetcher stays in but learns about the fast path too (`resolution_source_provider(...,
 fast_path=)`), and its two EXPENSIVE escalation rungs, the Chromium render and the paid
 `url_context` read, decline on it before any side effect, each recording a `fast_path` skip
@@ -2378,8 +2034,8 @@ time-budget step for how the budget is granted and what it cuts.
 
 ## Cost note
 
-The research providers hit live, paid APIs (AskNews, Exa, Perplexity, OpenRouter
-credits, Google grounding, FRED). Running the bot or a backtest spends real money
+The research providers hit live, paid APIs (AskNews, Exa, OpenRouter credits,
+Google grounding, FRED). Running the bot or a backtest spends real money
 and, in live modes, publishes to the platform it forecasts (Metaculus, or
 competitions.mantic.com in `--mode mantic`). Do not launch a paid run without the
 operator's approval; see `AGENTS.md` "Cost discipline". The unit/integration test

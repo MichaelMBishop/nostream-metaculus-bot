@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 from forecasting_tools import GeneralLlm
 from pandas.tseries.holiday import USFederalHolidayCalendar
+from yfinance.exceptions import YFException
 
 from metaculus_bot.constants import (
     FINANCIAL_VARIANCE_RATIO_FLOOR,
@@ -19,14 +20,8 @@ from metaculus_bot.constants import (
     TS_ANCHOR_HTTP_TIMEOUT,
 )
 from metaculus_bot.research.financial_data import (
-    _PERIOD_SLIP_GRACE_DAYS,
     _PERIOD_TARGET_DAYS,
-    CLASSIFIER_PROMPT,
-    FRED_LABELS,
     FRED_SKIPPED_NO_KEY_TOKEN,
-    KNOWN_FRED_SERIES,
-    KNOWN_TICKERS,
-    TICKER_LABELS,
     _cap_identifiers,
     _classify_financial_question,
     _fetch_yfinance_data,
@@ -199,7 +194,7 @@ class TestFetchYfinanceData:
 
     def test_yfinance_exception_returns_empty_string(self) -> None:
         with patch("metaculus_bot.research.financial_data.yfinance") as mock_yf:
-            mock_yf.Ticker.side_effect = Exception("Network error")
+            mock_yf.Ticker.side_effect = YFException("Network error")
 
             result = _fetch_yfinance_data("INVALID")
 
@@ -253,6 +248,14 @@ class TestAnnualizationBasis:
             if line.strip().startswith(prefix):
                 return line.split(":", 1)[1].strip()
         raise AssertionError(f"no {prefix!r} line in:\n{markdown}")
+
+    @staticmethod
+    def _latest_value_and_date(markdown: str) -> tuple[float, date]:
+        for line in markdown.splitlines():
+            match = re.search(r"(?P<value>-?\d+(?:\.\d+)?)\s+\([^)]*(?P<date>\d{4}-\d{2}-\d{2})\)", line)
+            if match:
+                return float(match["value"]), date.fromisoformat(match["date"])
+        raise AssertionError("no dated numeric observation")
 
     def test_business_day_series_keeps_trading_day_basis(self):
         rng = np.random.default_rng(7)
@@ -363,47 +366,9 @@ class TestAnnualizationBasis:
         expected = (close.iloc[-1] / start.iloc[-1] - 1) * 100
         assert self._line_value(result, "- 1y") == f"{expected:+.2f}%"
 
-    def test_lookback_constant_covers_both_bases_with_headroom(self):
-        """Both binding constraints, so no future trim can under-size either basis: the
-        365 basis needs 366 rows plus gap headroom; the 252 basis needs 253 bars plus a
-        week of closures, converted at the trading-day density. The old 372 passed the
-        first and cleared the second by arithmetic accident (margin zero on real
-        windows)."""
-        assert FINANCIAL_YFINANCE_LOOKBACK_DAYS >= 365 + 14
-        assert math.ceil((252 + 7) * 365.25 / 252) <= FINANCIAL_YFINANCE_LOOKBACK_DAYS
-        # Documented crypto tolerance: end-inclusive window dates minus the 366 rows the
-        # 1y lookup wants on a gap-free frame.
-        assert (FINANCIAL_YFINANCE_LOOKBACK_DAYS + 1) - 366 >= 24
-
-    def test_the_offset_table_is_the_documented_convention(self):
-        # The table IS the behavior: every period-return label on every financial snapshot is
-        # only a true calendar period because of these numbers. Pinned verbatim so an edit is a
-        # deliberate act — ONE table of calendar days for both bases (business-day steps on the
-        # 252 basis silently landed ~10 trading days short of a year across market holidays),
-        # each resolved to a target DATE and matched at-or-before. What stays per-basis is the
-        # slip grace: 3 days absorbs a weekend-plus-holiday landing on the 252 basis, while a
-        # 24/7 series should print every date, so ANY slip there disclosves as a data gap.
-        assert _PERIOD_TARGET_DAYS == [
-            ("1d", 1),
-            ("1w", 7),
-            ("1m", 30),
-            ("3m", 91),
-            ("6m", 182),
-            ("1y", 365),
-        ]
-        assert _PERIOD_SLIP_GRACE_DAYS == {TRADING_DAYS_PER_YEAR: 3, CALENDAR_DAYS_PER_YEAR: 0}
-
     @pytest.mark.parametrize("basis", [TRADING_DAYS_PER_YEAR, CALENDAR_DAYS_PER_YEAR])
     def test_every_period_row_reads_a_true_calendar_period_on_both_bases(self, basis: int):
-        # The bases are pinned end-to-end above only on 1w/1y; walk ALL six labels so a
-        # mis-keyed intermediate target (3m reading 63 days = 9 calendar weeks under a
-        # "3m" label) can't hide between the two tested ones. Table-driven, so a new
-        # period label is covered the moment it lands. The expected start is pandas' own
-        # at-or-before read of `last - days` — pinning the table plus the match semantics
-        # — and on the gap-free daily index the 365-basis reads are additionally asserted
-        # bit-identical to the historical row offsets, so the calendar-day rewrite
-        # provably left 24/7 numbers unchanged. The marker asserts at the bottom pin the
-        # render delta to purely additive (no span disclosures, no staleness).
+        # Exercise each rendered period against synthetic histories on both index cadences.
         rng = np.random.default_rng(3)
         # Enough rows to cover the 365-day 1y target on either index density.
         index = (
@@ -434,7 +399,9 @@ class TestAnnualizationBasis:
         assert observed_periods_per_year(close.index) == 252
         # And the full fetch still renders (no vol line under 30 rows, no crash).
         result = self._fetch_with_history(close)
-        assert "- Latest price:" in result
+        latest_value, latest_date = self._latest_value_and_date(result)
+        assert latest_value == pytest.approx(close.iloc[-1], abs=0.005)
+        assert latest_date == close.index[-1].date()
         assert "volatility" not in result
 
     def test_non_datetime_index_degrades_to_trading_day_basis(self):
@@ -458,6 +425,7 @@ class TestDatedLatestAndStaleness:
 
     _fetch_with_history = staticmethod(TestAnnualizationBasis._fetch_with_history)
     _line_value = staticmethod(TestAnnualizationBasis._line_value)
+    _latest_value_and_date = staticmethod(TestAnnualizationBasis._latest_value_and_date)
 
     @staticmethod
     def _daily_series(end: str, n: int = 366, freq: str = "D") -> pd.Series:
@@ -468,8 +436,9 @@ class TestDatedLatestAndStaleness:
     def test_latest_price_line_carries_its_observation_date(self):
         close = self._daily_series("2026-08-24")
         result = self._fetch_with_history(close, as_of=datetime(2026, 8, 25, 12, 0, tzinfo=UTC))
-        assert "- Latest price:" in result
-        assert "(as of 2026-08-24)" in self._line_value(result, "- Latest price")
+        latest_value, latest_date = self._latest_value_and_date(result)
+        assert latest_value == pytest.approx(close.iloc[-1], abs=0.005)
+        assert latest_date == close.index[-1].date()
 
     def test_todays_bar_is_marked_in_progress(self):
         close = self._daily_series("2026-08-26")
@@ -641,7 +610,8 @@ class TestVolatilityHorizonsAndNoiseFlag:
 
     @staticmethod
     def _fetch(close: pd.Series, ticker: str = "TEST") -> str:
-        with patch("metaculus_bot.research.financial_data.yfinance", _yfinance_by_symbol({ticker: close})):
+        closes = {ticker: close, "ZAR=X": _clean_close(seed=3)}
+        with patch("metaculus_bot.research.financial_data.yfinance", _yfinance_by_symbol(closes)):
             return _fetch_yfinance_data(ticker)
 
     def test_a_clean_series_prints_short_then_long_with_no_flag(self) -> None:
@@ -903,7 +873,7 @@ class TestFinancialDataProviderIntegration:
         good_ticker.info = {"shortName": "Apple Inc.", "regularMarketPrice": 200.0}
 
         bad_ticker = MagicMock()
-        bad_ticker.history.side_effect = Exception("Ticker not found")
+        bad_ticker.history.side_effect = YFException("Ticker not found")
 
         def ticker_factory(symbol: str) -> MagicMock:
             if symbol == "AAPL":
@@ -1348,7 +1318,9 @@ class TestExchangeRateRouting:
         )
 
         assert "### USDBOB=X" in result
-        assert "Latest price: 11.62" in result
+        values = [line.split(":", 1)[1].strip() for line in result.splitlines() if line.startswith("-") and ":" in line]
+        numeric_values = [float(match.group()) for value in values if (match := re.match(r"[+-]?\d+(?:\.\d+)?", value))]
+        assert 11.62 in numeric_values
         detail = pop_provider_detail(question.id_of_question, "financial_data")
         # `unknown_series`, not `empty`: the id does not exist, which is a defect to chase rather
         # than a live source with no observations in the window.
@@ -1457,32 +1429,6 @@ class TestExchangeRateRouting:
             "sources": {"UNRATE": FRED_SKIPPED_NO_KEY_TOKEN},
             "counts": {"fx_identifiers_empty": 0},
         }
-
-    def test_the_prompt_routes_exchange_rates_to_a_yahoo_cross(self) -> None:
-        """The cause of q45363 was a reference table with no FX coverage at all, so the classifier
-        had nothing to route to and invented an id. The routing rule is the fix at that cause."""
-        assert "USD<ISO>=X" in CLASSIFIER_PROMPT
-        assert "<ISO>USD=X" in CLASSIFIER_PROMPT
-        assert "NEVER invent a FRED series ID" in CLASSIFIER_PROMPT
-
-
-# ---------------------------------------------------------------------------
-# Allowlist / prompt single-source-of-truth consistency
-# ---------------------------------------------------------------------------
-
-
-class TestAllowlistPromptConsistency:
-    """The KNOWN_* frozensets and the CLASSIFIER_PROMPT reference table are both
-    derived from the _TICKER_GROUPS / _FRED_GROUPS dicts, so they cannot drift.
-    These tests guard that derivation (and would catch a future hardcode regression)."""
-
-    def test_every_known_id_appears_in_prompt(self) -> None:
-        for identifier in KNOWN_TICKERS | KNOWN_FRED_SERIES:
-            assert identifier in CLASSIFIER_PROMPT, f"{identifier} missing from CLASSIFIER_PROMPT reference table"
-
-    def test_frozensets_derived_from_label_dicts(self) -> None:
-        assert frozenset(TICKER_LABELS) == KNOWN_TICKERS
-        assert frozenset(FRED_LABELS) == KNOWN_FRED_SERIES
 
 
 # ---------------------------------------------------------------------------

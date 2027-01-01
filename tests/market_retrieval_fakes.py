@@ -21,7 +21,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -75,6 +75,7 @@ class _FakeStreamContent:
 class FakeResponse:
     def __init__(self, status: int, payload: Any = None, text: str | None = None, raw_content: bytes | None = None):
         self.status = status
+        self.headers: dict[str, str] = {}
         self._payload = payload
         # Real aiohttp serves `.text()` and `.content` from ONE body, so an error-page stub must
         # stream its text too: the non-200 log path reads a BOUNDED snippet off `.content`, and a
@@ -125,9 +126,9 @@ class FakeSession:
                 idx = min(self._call_counts[prefix], len(handler_list) - 1)
                 self._call_counts[prefix] += 1
                 handler = handler_list[idx]
-                if callable(handler):
-                    return handler(params or {})
-                return handler
+                if isinstance(handler, FakeResponse):
+                    return handler
+                return handler(params or {})
         raise AssertionError(f"no handler for URL {url}")
 
     async def close(self) -> None:
@@ -196,7 +197,9 @@ def market_llm(
 
         async def invoke(self, prompt: str) -> str:
             if RANKER_CUE in prompt:
-                return ranking(prompt) if callable(ranking) else ranking
+                if isinstance(ranking, str):
+                    return ranking
+                return ranking(prompt)
             return author
 
     return FakeLlm
@@ -433,7 +436,7 @@ def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     a suite mysteriously slow rather than red. The second target is the SUBMODULE, not the
     `venues` package: the package re-export is a separate binding the pull never reads.
     """
-    monkeypatch.setattr("metaculus_bot.research.market_retrieval.http.HTTP_RETRY_BACKOFF_SECS", 0.0)
+    monkeypatch.setattr("metaculus_bot.research.market_retrieval.http.HTTP_RETRY_BACKOFFS_SECS", (0.0, 0.0))
     monkeypatch.setattr(venues.kalshi, "HTTP_RETRY_BACKOFF_SECS", 0.0)
 
 
@@ -460,13 +463,13 @@ async def fetch_snapshot(
 def market_row(
     title: str,
     *,
-    platform: str = "polymarket",
+    platform: Literal["polymarket", "kalshi", "manifold", "predictit"] = "polymarket",
     tier: str = "same_quantity_other_cut",
     why: str = "same series, adjacent month",
     rules: str = "rules text",
 ) -> MarketMatch:
     return MarketMatch(
-        platform=platform,  # type: ignore[arg-type]
+        platform=platform,
         market_title=title,
         market_url=f"https://example.com/{platform}",
         implied_prob_yes=0.5,

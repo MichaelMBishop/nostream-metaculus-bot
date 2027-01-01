@@ -86,7 +86,12 @@ from metaculus_bot.constants import (
 )
 from metaculus_bot.research import rendered_fetch
 from metaculus_bot.research.fetch_ladder import guard
-from metaculus_bot.research.http_fetch import MAX_REDIRECTS, REDIRECT_STATUSES, semaphore_for_host
+from metaculus_bot.research.http_fetch import (
+    MAX_REDIRECTS,
+    REDIRECT_STATUSES,
+    is_wikimedia_host,
+    semaphore_for_host,
+)
 from metaculus_bot.research.resolution_fetch_result import _NON_OK_FETCH_STATUS, PDF_CONTENT_TYPES
 
 logger = logging.getLogger(__name__)
@@ -385,7 +390,7 @@ async def fetch_impersonated(
 ) -> ImpersonatedResponse:
     """GET ``url`` with a Chrome fingerprint, following redirects by hand under the SSRF guard.
 
-    ``host_sems`` is the caller's own netloc-to-``Semaphore(1)`` map (Tier-1's process-wide
+    ``host_sems`` is the caller's own netloc-to-semaphore map (Tier-1's process-wide
     ``http_fetch.host_semaphores()``, gap-fill v2's module global), taken as the MAP because
     redirect hops may land on other hosts and each hop must contend on ITS host's gate.
     ``deadline_monotonic_s`` is the instant the whole call must be done by and
@@ -473,6 +478,10 @@ async def _fetch_pinned_hop(
     that dial holds a body that no longer declares a document to it: a host cannot declare a PDF
     once and then serve a page-cap-busting HTML body under the document cap.
     """
+    host = urlparse(hop_url).hostname or ""
+    if is_wikimedia_host(host):
+        # A Chrome TLS fingerprint paired with Wikimedia's required bot identity is incoherent.
+        raise ImpersonateDeclined("the TLS impersonation fingerprint is incompatible with Wikimedia")
     pinned = await _within_budget(
         rendered_fetch.resolve_pinned_host(hop_url), deadline_monotonic_s, waiting_on="the vetting lookup"
     )
@@ -668,18 +677,13 @@ def _pinned_session(resolve_entry: str, hop_timeout_s: float) -> AsyncSession:
         CurlOpt.RESOLVE: [resolve_entry],
         CurlOpt.PROXY: "",
         CurlOpt.NOPROXY: "*",
+        CurlOpt.CAINFO: certifi.where(),
     }
     return AsyncSession(
-        # The concrete profile, never the ``"chrome"`` alias (see the constant). curl-cffi types the
-        # parameter as a Literal of its profile names; the constant is a plain ``str``.
-        impersonate=IMPERSONATE_BROWSER_TARGET,  # pyright: ignore[reportArgumentType]  # profile name held as str
+        impersonate=IMPERSONATE_BROWSER_TARGET,
         allow_redirects=False,
-        # Mirrors ``http_fetch.build_session``'s certifi pinning: trade.gov failed the handshake
-        # against the machine's default store and succeeded against certifi's, so which sources are
-        # reachable was a property of the machine. curl-cffi routes a ``str`` to ``CURLOPT_CAINFO``
-        # and otherwise reads ``REQUESTS_CA_BUNDLE`` / ``CURL_CA_BUNDLE`` from the environment; its
-        # hint says ``bool``, its runtime accepts the path.
-        verify=certifi.where(),  # pyright: ignore[reportArgumentType]  # CA bundle path; the hint is narrower than the runtime
+        # curl-cffi types ``verify`` as ``bool``; set the same CA bundle through libcurl's option.
+        verify=True,
         timeout=hop_timeout_s,
         curl_options=curl_options,
         # The session is single-use and nothing reads its jar. curl-cffi parses every

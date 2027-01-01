@@ -53,7 +53,7 @@ def _rationale_with_json(payload: dict) -> str:
 
 def _make_bot() -> TemplateForecaster:
     test_llm = GeneralLlm(model="test-model", temperature=0.0)
-    llms: dict = {
+    llms: dict[str, str | GeneralLlm | list[GeneralLlm] | None] = {
         "forecasters": [test_llm],
         "stacker": test_llm,
         "analyzer": test_llm,
@@ -67,7 +67,7 @@ def _make_bot() -> TemplateForecaster:
         predictions_per_research_report=1,
         publish_reports_to_metaculus=False,
         aggregation_strategy=AggregationStrategy.MEAN,
-        llms=llms,  # type: ignore[arg-type]
+        llms=llms,
         is_benchmarking=True,
     )
 
@@ -107,7 +107,7 @@ def _run_make_prediction(bot: TemplateForecaster, q, llm, rationale: str) -> Rea
     - _run_forecast_on_binary is the real LLM call we want to short-circuit.
     """
 
-    async def fake_forecast(_q, _r, _llm, _chart_b64=None):
+    async def fake_forecast(_q, _r, _llm, _chart_b64=None, *, peer_images=()):
         await asyncio.sleep(0)
         return ReasonedPrediction(prediction_value=0.35, reasoning=rationale)
 

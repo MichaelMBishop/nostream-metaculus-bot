@@ -43,10 +43,21 @@ from metaculus_bot.research.market_retrieval.venues._shared import RULES_TEXT_MA
 
 logger = logging.getLogger(__name__)
 
+
+def _timestamp_ms(value: Any) -> datetime | None:
+    milliseconds = safe_float(value)
+    if milliseconds is None:
+        return None
+    try:
+        return datetime.fromtimestamp(milliseconds / 1000, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 MANIFOLD_SEARCH_URL = "https://api.manifold.markets/v0/search-markets"
 MANIFOLD_MARKET_URL = "https://api.manifold.markets/v0/market"
 
-MANIFOLD_MAX_ATTEMPTS = 2
+MANIFOLD_MAX_ATTEMPTS = 3
 
 # The ONE ``outcomeType`` whose market-level ``probability`` is a probability — see the module
 # docstring for why this is an allow-list. Every other type either publishes that field as null
@@ -229,8 +240,10 @@ def parse_manifold_matches(payload: Any, *, width: int) -> list[MarketMatch] | N
                 match_confidence=100.0 - rank,
                 raw_rules=manifold_rules_text(market),
                 total_volume=safe_float(market.get("volume")),
-                liquidity=safe_float(market.get("totalLiquidity")),
                 num_bettors=safe_int(market.get("uniqueBettorCount")),
+                currency=str(market.get("token") or ""),
+                last_trade_time=_timestamp_ms(market.get("lastBetTime")),
+                last_update_time=_timestamp_ms(market.get("lastUpdatedTime")),
                 venue_market_id=str(market.get("id") or ""),
                 retrieval_channel="venue_search",
                 scalar_estimate=scalar_estimate,
@@ -277,14 +290,14 @@ async def manifold_market_detail(session: Any, market_id: str) -> dict[str, Any]
 
     ``None`` on any failure, which the enrichment hook treats as "leave the row title-only":
     a lost detail GET costs no recall, only rules text and — on a multi-outcome row — its only
-    price. One attempt, no retry — 60 of these fire per question under a 10s fan-out wall, and a
-    row's description is not worth spending that wall on twice.
+    price. Two attempts recover one transient response failure; the enrichment hook still bounds
+    all detail requests together under its 10s fan-out wall.
     """
     payload = await http_get_with_backoff(
         session,
         f"{MANIFOLD_MARKET_URL}/{market_id}",
         {},
-        max_attempts=1,
+        max_attempts=2,
         retryable_statuses=(429, 500, 502, 503, 504),
         label=f"Manifold detail id={market_id[:40]!r}",  # HARNESS-SCAN-EXEMPT-subsampling  # log-label truncation
     )
@@ -402,6 +415,7 @@ def manifold_answer_children(detail: dict[str, Any]) -> tuple[MarketChild, ...]:
         if not text or raw_probability is None:
             continue
         probability = _priced_or_none(raw_probability, volume=volume)
+        changes = answer.get("probChanges") or {}
         children.append(
             MarketChild(
                 title=text[:MANIFOLD_ANSWER_TEXT_MAX_CHARS],
@@ -413,6 +427,9 @@ def manifold_answer_children(detail: dict[str, Any]) -> tuple[MarketChild, ...]:
                 # stays open, so this is per-answer rather than the market's own flag.
                 is_resolved=bool(answer.get("resolution")),
                 price_withheld=probability is None,
+                currency=str(detail.get("token") or ""),
+                price_change_1d=safe_float(changes.get("day")),
+                price_change_1w=safe_float(changes.get("week")),
             )
         )
     return tuple(children)

@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from forecasting_tools import GeneralLlm, ReasonedPrediction
+from forecasting_tools.ai_models.ai_utils.openai_utils import VisionMessageData
 
 from main import TemplateForecaster
 from metaculus_bot.drop_telemetry import (
@@ -36,20 +37,23 @@ from metaculus_bot.exceptions import ValueExtractionError
 _LOGGER = "metaculus_bot.drop_telemetry"
 
 
-def _distinct_forecaster_llms(models: list[str]) -> list[MagicMock]:
+class DropTelemetryLlm(GeneralLlm):
+    """A no-network model with a distinct slug for each attribution test."""
+
+    async def invoke(
+        self, prompt: str | VisionMessageData | list[dict[str, str]], system_prompt: str | None = None
+    ) -> str:
+        return "mock reasoning"
+
+
+def _distinct_forecaster_llms(models: list[str]) -> list[GeneralLlm]:
     """Build mock GeneralLlm forecasters with DISTINCT model slugs so drop
     attribution can be asserted per model."""
-    out: list[MagicMock] = []
-    for slug in models:
-        llm = MagicMock(spec=GeneralLlm)
-        llm.model = slug
-        llm.invoke = AsyncMock(return_value="mock reasoning")
-        out.append(llm)
-    return out
+    return [DropTelemetryLlm(model=slug) for slug in models]
 
 
 def _bot_with_distinct_forecasters(models: list[str], **kwargs: Any) -> TemplateForecaster:
-    llms_config = {
+    llms_config: dict[str, str | GeneralLlm | list[GeneralLlm] | None] = {
         "forecasters": _distinct_forecaster_llms(models),
         "summarizer": "mock_summarizer_model",
         "parser": "mock_parser_model",
@@ -60,7 +64,7 @@ def _bot_with_distinct_forecasters(models: list[str], **kwargs: Any) -> Template
     bot._get_notepad = AsyncMock(
         return_value=MagicMock(total_research_reports_attempted=0, total_predictions_attempted=0)
     )
-    bot.run_research = AsyncMock(return_value="mock research")
+    bot.run_research_with_loop = AsyncMock(return_value=("mock research", None))
     return bot
 
 
@@ -73,7 +77,7 @@ class TestDropSiteAttribution:
         bot = _bot_with_distinct_forecasters(["prov/model-slow"], min_forecasters_to_publish=1)
         monkeypatch.setattr("metaculus_bot.forecaster.FORECASTER_SOFT_DEADLINE", 0.05)
 
-        async def slow_make_prediction(question, research, llm, chart_b64=None):
+        async def slow_make_prediction(question, research, llm, chart_b64=None, *, peer_images=()):
             await asyncio.sleep(5)
             return ReasonedPrediction(prediction_value=0.5, reasoning="never")
 
@@ -97,17 +101,17 @@ class TestDropSiteAttribution:
     )
     @pytest.mark.asyncio
     async def test_raised_exception_records_cause(self, exc: BaseException, expected_cause: str, mock_binary_question):
-        """Gather done-loop site: the raised-exception drop is attributed to the right
+        """Model boundary: the raised-exception drop is attributed to the right
         model and classified by inspecting the already-caught exception — zero_output
         reuses llm_retry's own classifier so telemetry agrees with retry."""
         bot = _bot_with_distinct_forecasters(["prov/model-a", "prov/model-b"], min_forecasters_to_publish=1)
 
-        async def per_model(question, research, llm, qid, chart_b64=None):
+        async def per_model(question, research, llm, chart_b64=None, *, peer_images=()):
             if llm.model == "prov/model-a":
                 return ReasonedPrediction(prediction_value=0.5, reasoning="ok")
             raise exc
 
-        bot._forecaster_with_soft_deadline = cast(Any, per_model)
+        bot._make_prediction = cast(Any, per_model)
 
         result = await bot._research_and_make_predictions(mock_binary_question)
 
@@ -125,7 +129,7 @@ class TestDropSiteAttribution:
         monkeypatch.setattr("metaculus_bot.stacking_route.WALL_CLOCK_STACKING_MIN_BUDGET", 0.0)
         bot = _bot_with_distinct_forecasters(["prov/model-fast", "prov/model-slow"], min_forecasters_to_publish=1)
 
-        async def mixed(question, research, llm, qid, chart_b64=None):
+        async def mixed(question, research, llm, qid, chart_b64=None, *, peer_images=()):
             if llm.model == "prov/model-fast":
                 return ReasonedPrediction(prediction_value=0.5, reasoning="ok")
             await asyncio.sleep(10)

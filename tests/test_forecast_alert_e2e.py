@@ -23,10 +23,11 @@ import requests
 from forecasting_tools.ai_models import general_llm as general_llm_module
 from requests.adapters import HTTPAdapter
 
-from metaculus_bot import cli
+from metaculus_bot import api_preflight, cli
 from metaculus_bot import forecaster as forecaster_module
-from metaculus_bot.api_preflight import ApiIdentityError
+from metaculus_bot.api_preflight import ApiIdentityError, ApiUnreachableError
 from metaculus_bot.constants import DONATED_OPENROUTER_KEY_ENABLED_ENV, MANTIC_TOKEN_ENV
+from metaculus_bot.llm_configs import FORECASTER_LLMS
 from metaculus_bot.research.market_retrieval.venues import POLYMARKET_MAX_ATTEMPTS
 from metaculus_bot.run_status import RUN_STATUS
 from tests import mantic_e2e_harness as mantic
@@ -57,14 +58,15 @@ def _install_cli_harness(
     offline._install_env(monkeypatch)
     monkeypatch.setenv(DONATED_OPENROUTER_KEY_ENABLED_ENV, "false")
     offline._install_llm_router(monkeypatch)
+    monkeypatch.setattr(cli, "mantic_forecasters", lambda: [*FORECASTER_LLMS, FORECASTER_LLMS[0]])
 
     if not full_research:
 
-        async def stub_research(self: Any, question: Any, time_budget: Any = None) -> str:
+        async def stub_research(self: Any, question: Any, time_budget: Any = None) -> tuple[str, None]:
             del self, question, time_budget
-            return "## Research Summary\n\nOffline end-to-end fixture research.\n"
+            return "## Research Summary\n\nOffline end-to-end fixture research.\n", None
 
-        monkeypatch.setattr(offline.TemplateForecaster, "run_research", stub_research)
+        monkeypatch.setattr(offline.TemplateForecaster, "run_research_with_loop", stub_research)
     else:
         offline._install_provider_stubs(monkeypatch)
 
@@ -72,7 +74,7 @@ def _install_cli_harness(
         routed_acompletion = general_llm_module.acompletion
         timeout_used = False
         real_sleep = asyncio.sleep
-        monkeypatch.setattr(forecaster_module, "FORECASTER_SOFT_DEADLINE", 5.0)
+        monkeypatch.setattr(forecaster_module, "FORECASTER_SOFT_DEADLINE", 1.0)
 
         async def timeout_one_forecaster(**kwargs: Any) -> Any:
             nonlocal timeout_used
@@ -219,7 +221,7 @@ def test_clean_cli_run_persists_success_and_renders_notification(
 
     status = _read_runtime_status(status_path)
     assert status["outcome"] == "clean"
-    assert status["models"]["attempted"] == status["models"]["succeeded"] == 3
+    assert status["models"]["attempted"] == status["models"]["succeeded"] == 4
     assert status["publishing"]["forecasts"] == {"attempted": 1, "succeeded": 1, "failed": 0}
     assert status["publishing"]["comments"] == {"attempted": 1, "succeeded": 1, "failed": 0}
     assert len([request for request in recorded_requests if request.path == mantic._FORECAST_PATH]) == 1
@@ -227,7 +229,7 @@ def test_clean_cli_run_persists_success_and_renders_notification(
 
     summary, output, annotation = _render_notification(tmp_path, status_path, outcome="success")
     assert "Forecast run: Clean" in summary
-    assert "Models: 3/3 succeeded" in summary
+    assert "Models: 4/4 succeeded" in summary
     assert "Forecasts: 1/1 succeeded" in summary
     assert "Comments: 1/1 succeeded" in summary
     assert "title=Published OK" in output
@@ -264,7 +266,7 @@ def test_partial_polymarket_loss_still_publishes_and_keeps_cli_red(
     assert "Polymarket HTTP 403" in summary
     assert "lookups affected" in summary
     assert "source checks affected" in summary
-    assert "3/3 succeeded" in summary
+    assert "4/4 succeeded" in summary
     assert "Forecasts: 1/1 succeeded" in summary
     assert "Comments: 1/1 succeeded" in summary
     assert "title=Published OK; Polymarket HTTP 403" in output
@@ -288,7 +290,7 @@ def test_partial_manifold_detail_failure_remains_clean_and_renders_known_success
     assert all(cause["component"] != "resolution_source" for cause in status["causes"])
     assert ("wc26brazil", 503) in detail_responses
     assert any(status_code == 200 and market_id != "wc26brazil" for market_id, status_code in detail_responses)
-    assert status["models"]["attempted"] == status["models"]["succeeded"] == 3
+    assert status["models"]["attempted"] == status["models"]["succeeded"] == 4
     assert status["publishing"]["forecasts"] == {"attempted": 1, "succeeded": 1, "failed": 0}
     assert status["publishing"]["comments"] == {"attempted": 1, "succeeded": 1, "failed": 0}
     assert any(request.path == mantic._FORECAST_PATH for request in recorded_requests)
@@ -297,7 +299,7 @@ def test_partial_manifold_detail_failure_remains_clean_and_renders_known_success
     summary, output, annotation = _render_notification(tmp_path, status_path, outcome="success")
     assert "Forecast run: Clean" in summary
     assert "Resolution source provider failure" not in summary
-    assert "Models: 3/3 succeeded" in summary
+    assert "Models: 4/4 succeeded" in summary
     assert "Forecasts: 1/1 succeeded" in summary
     assert "Comments: 1/1 succeeded" in summary
     assert "title=Published OK" in output
@@ -337,7 +339,7 @@ def test_empty_asknews_source_check_remains_clean_under_existing_alert_policy(
     ]
     assert len(empty_asknews_checks) == 1
     assert empty_asknews_checks[0]["affected"] == empty_asknews_checks[0]["attempted"] == 1
-    assert status["models"]["attempted"] == status["models"]["succeeded"] == 3
+    assert status["models"]["attempted"] == status["models"]["succeeded"] == 4
     assert status["publishing"]["forecasts"] == {"attempted": 1, "succeeded": 1, "failed": 0}
     assert status["publishing"]["comments"] == {"attempted": 1, "succeeded": 1, "failed": 0}
     assert any(request.path == mantic._FORECAST_PATH for request in recorded_requests)
@@ -359,8 +361,8 @@ def test_model_timeout_keeps_survivors_publishing_and_cli_red(monkeypatch: pytes
 
     status = _read_runtime_status(status_path)
     assert status["outcome"] == "degraded"
-    assert status["models"]["attempted"] == 3
-    assert status["models"]["succeeded"] == 2
+    assert status["models"]["attempted"] == 4
+    assert status["models"]["succeeded"] == 3
     assert status["models"]["timed_out"] == 1
     assert status["publishing"]["forecasts"]["succeeded"] == 1
     assert status["publishing"]["comments"]["succeeded"] == 1
@@ -368,7 +370,7 @@ def test_model_timeout_keeps_survivors_publishing_and_cli_red(monkeypatch: pytes
     assert any(request.path == mantic._COMMENT_PATH for request in recorded_requests)
 
     summary, output, annotation = _render_notification(tmp_path, status_path, outcome="failure")
-    assert "Models: 2/3 succeeded, 1 timed out, 1 dropped" in summary
+    assert "Models: 3/4 succeeded, 1 timed out, 1 dropped" in summary
     assert "Forecasts: 1/1 succeeded" in summary
     assert "Comments: 1/1 succeeded" in summary
     assert "1 model timed out" in output
@@ -444,4 +446,48 @@ def test_invalid_mantic_credentials_write_setup_failure_status(monkeypatch: pyte
     assert "Forecast run: Hard Failure" in summary
     assert "Setup authentication error" in summary
     assert "title=Failed; Setup authentication error" in output
+    assert "::error" in annotation
+
+
+@pytest.mark.e2e
+def test_mantic_preflight_502_writes_http_setup_failure_status(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    status_path = tmp_path / "run_logs" / "status.json"
+    monkeypatch.setenv("FORECAST_RUN_STATUS_PATH", str(status_path))
+    monkeypatch.setenv(DONATED_OPENROUTER_KEY_ENABLED_ENV, "false")
+    monkeypatch.setenv(MANTIC_TOKEN_ENV, _PRIVATE_TOKEN)
+    monkeypatch.setattr(sys, "argv", ["main.py", "--mode", "mantic"])
+    monkeypatch.setattr(api_preflight, "_RETRY_DELAY_SECONDS", 0)
+    RUN_STATUS.reset()
+    requests_seen: list[requests.PreparedRequest] = []
+
+    def reject_preflight_with_edge_error(
+        _adapter: HTTPAdapter, request: requests.PreparedRequest, **_kwargs: Any
+    ) -> requests.Response:
+        requests_seen.append(request)
+        assert urlparse(request.url or "").path.endswith("/posts/")
+        assert "Authorization" not in request.headers
+        return json_response({"detail": "temporary edge error"}, status=502, request=request)
+
+    monkeypatch.setattr(HTTPAdapter, "send", reject_preflight_with_edge_error)
+
+    with pytest.raises(ApiUnreachableError, match="502"):
+        cli.main()
+
+    assert len(requests_seen) == 2
+    status = _read_runtime_status(status_path)
+    assert status["outcome"] == "hard_failure"
+    assert status["causes"] == [
+        {
+            "component": "setup",
+            "unit": "alerts",
+            "affected": 1,
+            "attempted": None,
+            "error_type": "http_error",
+            "http_status": 502,
+        }
+    ]
+
+    summary, output, annotation = _render_notification(tmp_path, status_path, outcome="failure")
+    assert "Setup HTTP 502" in summary
+    assert "title=Failed; Setup HTTP 502" in output
     assert "::error" in annotation

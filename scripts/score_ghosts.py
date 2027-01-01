@@ -1,25 +1,19 @@
-"""Score gap-fill v2 ghost forecasts against resolutions (paired vs published).
+"""Score pre-research dry runs against same-run Opus continuation forecasts.
 
-The agentic gap-fill loop (v2) logs an unpublished "ghost" forecast per question for
-telemetry. Comparing those ghosts to the actually-published forecast on resolved
-questions is the NAMED GATE for retiring v1 gap-fill: if the v2-driven ghost
-consistently out-scores the published forecast, v2 is carrying its weight.
+The continuation comparison pairs ``GHOST_PRE_JSON`` with the raw Opus member forecast
+from the same question and run, then scores both against the resolution. Fallback and
+single-call forecasts are counted separately. Date pairs can be scored when
+resolved date records are supplied; the residual collector excludes them.
 
-Marker sources: ``GHOST_FORECAST_JSON`` (full fidelity, which makes numeric ghosts scoreable)
-is preferred over the legacy lossy ``GHOST_FORECAST`` summary for the same qid. ``GHOST_PRE_JSON``
-(the turn-one dry run) feeds the pre-identity split: a concluding ghost byte-identical to its
-dry run measures the driver's prior, not the loop's research, so the retirement gate reads the
-loop-moved subset, never the pool. Two same-driver paired reads then score two ghost variants of
-the same question in the same run against the resolution: pre versus post (delta = post minus
-pre, what v2's own research did to the driver) and plain versus with-v1
-(``GHOST_FORECAST_V1_JSON``, the ghost re-asked with gap-fill v1's section since 2026-09-09;
-delta = v1's marginal value on the driver, the mirror read). A date ghost is counted by type but
-unscoreable while the residual dataset excludes date questions.
+Historical reads compare concluding ghosts with published forecasts and with pre-research
+and v1 variants. The concluding ``GHOST_FORECAST_JSON`` and legacy ``GHOST_FORECAST``
+markers were retired at the agent-forecaster merge, so those reads cover older questions only.
+The full-fidelity JSON marker is preferred over the lossy summary when both are available.
 
 All markers are harvested into ``backtests/telemetry_archive/`` by ``make sync_telemetry``;
 resolved-question records come from a perf dataset JSON (``--perf-json``) or a live read-only
 pull (``--tournament``, free). The n=0 path must run cleanly and report "waiting on resolutions".
-Discrete-grid handling and the numeric approximation: docs/agentic_gap_fill.md "Scoring the ghosts".
+Discrete-grid handling and the numeric approximation live in this scorer and `performance_analysis/ghosts.py`.
 """
 
 from __future__ import annotations
@@ -28,157 +22,48 @@ import argparse
 import json
 import logging
 import math
-import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import mean, median
+from typing import Literal, TypedDict
 
 from metaculus_bot.api_preflight import verify_metaculus_api_identity
-from metaculus_bot.numeric.config import grid_step_constraints
+from metaculus_bot.constants import PMF_ABOVE_RANGE_KEY, PMF_BELOW_RANGE_KEY
+from metaculus_bot.llm_configs import OPUS_FORECASTER
+from metaculus_bot.numeric.pmf_grid import fold_bin_label
 from metaculus_bot.performance_analysis.collector import (
+    REQUEST_PACER,
     build_performance_dataset,
     load_dataset,
     resolve_numeric_record_to_score_inputs,
 )
-from metaculus_bot.scoring_common import binary_log_score, mc_log_score, numeric_log_score
+from metaculus_bot.performance_analysis.ghosts import (
+    ambiguous_post_ids,
+    clamp_ghost_to_published_bounds,
+    ghost_cdf_on_published_grid,
+    ghost_numeric_percentiles,
+    latest_ghost_per_qid,
+    normalize_json_ghost,
+    records_by_post_id,
+    select_ghost_per_qid,
+)
+from metaculus_bot.performance_analysis.id_mapping import QuestionIdMap
+from metaculus_bot.scoring_common import binary_log_score, mc_log_score, numeric_log_score, numeric_pmf_log_score
 from scripts.telemetry.archive import load_marker_records
 
 logger = logging.getLogger(__name__)
-
-_FLOAT = r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?"
-_BINARY_RE = re.compile(rf"posterior_prob=(?P<p>{_FLOAT})")
-_MEDIAN_RE = re.compile(rf"median=(?P<m>{_FLOAT})")
-_MC_PAIR_RE = re.compile(rf"(?P<name>[^=,]+)=(?P<prob>{_FLOAT})")
+OPUS_FORECASTER_MODEL = OPUS_FORECASTER.model
+_OpusSkipReason = Literal["fallback", "single_call", "unmatched"]
 
 
-def parse_ghost_summary(qtype: str, summary: str) -> float | dict[str, float] | None:
-    """Parse a legacy ``GHOST_FORECAST`` ``summary=`` payload into a scoreable value.
-
-    * binary          -> ``float`` posterior probability
-    * multiple_choice -> ``{option_name: prob}``
-    * numeric         -> ``{"median": float}`` (median only; not enough to log-score)
-    * anything else / empty -> ``None``
-    """
-    summary = (summary or "").strip()
-    if not summary:
-        return None
-    if qtype == "binary":
-        match = _BINARY_RE.search(summary)
-        return float(match.group("p")) if match else None
-    if qtype == "multiple_choice":
-        probs = {name.strip(): float(prob) for name, prob in _MC_PAIR_RE.findall(summary)}
-        return probs or None
-    if qtype == "numeric":
-        match = _MEDIAN_RE.search(summary)
-        return {"median": float(match.group("m"))} if match else None
-    return None
-
-
-def _latest_ghost_per_qid(ghosts: list[dict]) -> dict[int, dict]:
-    """Keep the newest ghost per question id (by run_date, then line_ts, then seq)."""
-    latest: dict[int, dict] = {}
-    for ghost in ghosts:
-        qid = ghost.get("qid")
-        if qid is None:
-            continue
-        key = (str(ghost.get("run_date", "")), str(ghost.get("line_ts") or ""), ghost.get("seq", 0))
-        current = latest.get(qid)
-        if current is None or key > (
-            str(current.get("run_date", "")),
-            str(current.get("line_ts") or ""),
-            current.get("seq", 0),
-        ):
-            latest[qid] = ghost
-    return latest
-
-
-def _normalize_json_ghost(record: dict) -> dict | None:
-    """Turn a harvested ``ghost_forecast_json`` record into a normalized ghost, or None.
-
-    The ``forecast_json`` field is a raw JSON string (never coerced by the marker
-    parser). None if it is missing / malformed so the caller can fall back to any
-    legacy ghost for the same qid.
-    """
-    raw = record.get("forecast_json")
-    if not isinstance(raw, str):
-        return None
-    try:
-        payload = json.loads(raw)
-    except (json.JSONDecodeError, ValueError, TypeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    return {
-        "qid": record.get("qid"),
-        "qtype": payload.get("qtype"),
-        "source": "json",
-        "payload": payload,
-        # Run identity: a paired read needs both halves from the SAME run (a qid can be forecast in several runs).
-        "run_id": record.get("run_id"),
-    }
-
-
-def _select_ghost_per_qid(json_ghosts: list[dict], legacy_ghosts: list[dict]) -> dict[int, dict]:
-    """Pick one normalized ghost to score per qid: JSON-source preferred, legacy fallback.
-
-    JSON ghosts carry the full forecast (deterministically parsable); legacy ghosts
-    carry only the lossy summary string. Within each source we keep the latest per
-    qid; a (well-formed) JSON ghost always wins over a legacy one for the same qid.
-    """
-    selected: dict[int, dict] = {}
-    for qid, record in _latest_ghost_per_qid(legacy_ghosts).items():
-        selected[qid] = {
-            "qid": qid,
-            "qtype": record.get("qtype"),
-            "source": "legacy",
-            "summary": record.get("summary", ""),
-        }
-    for qid, record in _latest_ghost_per_qid(json_ghosts).items():
-        normalized = _normalize_json_ghost(record)
-        if normalized is not None:
-            selected[qid] = normalized
-    return selected
-
-
-def _binary_prob(ghost: dict) -> float | None:
-    """Ghost's posterior probability, from either source."""
-    if ghost["source"] == "json":
-        prob = ghost["payload"].get("prob")
-        return float(prob) if isinstance(prob, (int, float)) and not isinstance(prob, bool) else None
-    parsed = parse_ghost_summary("binary", ghost.get("summary", ""))
-    return parsed if isinstance(parsed, float) else None
-
-
-def _mc_probs(ghost: dict) -> dict[str, float] | None:
-    """Ghost's option->prob dict, from either source."""
-    if ghost["source"] == "json":
-        option_probs = ghost["payload"].get("option_probs")
-        if not isinstance(option_probs, dict) or not option_probs:
-            return None
-        try:
-            return {str(name): float(prob) for name, prob in option_probs.items()}
-        except (TypeError, ValueError):
-            return None
-    parsed = parse_ghost_summary("multiple_choice", ghost.get("summary", ""))
-    return parsed if isinstance(parsed, dict) else None
-
-
-def _numeric_percentiles(ghost: dict) -> dict[float, float] | None:
-    """Ghost's full percentile->value map (fraction keys in [0, 1]), or None.
-
-    Only JSON-source ghosts carry the full percentile set; the legacy marker exposes
-    a median only and so can't be turned into a CDF.
-    """
-    if ghost["source"] != "json":
-        return None
-    declared = ghost["payload"].get("declared_percentiles")
-    if not isinstance(declared, dict) or len(declared) < 2:
-        return None
-    try:
-        return {float(pct): float(value) for pct, value in declared.items()}
-    except (TypeError, ValueError):
-        return None
+class _OpusTally(TypedDict):
+    unmatched: int
+    fallback: int
+    single_call: int
+    incomplete_tail_coverage: int
+    by_type: dict[str, list[float]]
 
 
 def _score_binary(ghost: dict, record: dict) -> dict | None:
@@ -186,9 +71,9 @@ def _score_binary(ghost: dict, record: dict) -> dict | None:
     resolution = record.get("resolution_parsed")
     if not isinstance(resolution, bool):
         return None
-    ghost_p = _binary_prob(ghost)
+    ghost_p = clamp_ghost_to_published_bounds(ghost, record)
     published_p = record.get("our_prob_yes")
-    if ghost_p is None or published_p is None:
+    if not isinstance(ghost_p, float) or published_p is None:
         return None
     ghost_ls = binary_log_score(ghost_p, resolution)
     published_ls = binary_log_score(float(published_p), resolution)
@@ -208,7 +93,7 @@ def _score_mc(ghost: dict, record: dict) -> dict | None:
     resolution = record.get("resolution_parsed")
     options = record.get("options") or []
     published_values = record.get("our_forecast_values")
-    ghost_probs = _mc_probs(ghost)
+    ghost_probs = clamp_ghost_to_published_bounds(ghost, record)
     if not isinstance(resolution, str) or resolution not in options:
         return None
     if not isinstance(ghost_probs, dict) or not all(opt in ghost_probs for opt in options):
@@ -229,43 +114,19 @@ def _score_mc(ghost: dict, record: dict) -> dict | None:
 
 
 def _paired_numeric_scores(
-    percentiles: dict[float, float],
+    ghost_cdf: list[float],
     published_cdf: list[float],
     score_inputs: tuple[float, float, float, float | None],
     *,
     open_lower: bool,
     open_upper: bool,
 ) -> dict:
-    """Rebuild the ghost CDF on the published grid, then log-score both sides.
+    """Log-score the ghost and published CDFs against shared numeric inputs.
 
     Returns the scored fields WITHOUT ``qid`` (the caller stamps it), or a
     ``scoreable: False`` stub naming which of the two steps failed.
     """
-    # Function-scoped so the test's patch of pchip_cdf.generate_pchip_cdf at its source is seen by the ghost build only.
-    from metaculus_bot.numeric.pchip_cdf import (  # noqa: PLC0415  # HARNESS-SCAN-EXEMPT-function-level-import  # late import: tests patch numeric.pchip_cdf.generate_pchip_cdf at source
-        generate_pchip_cdf,
-    )
-
     res_float, lower, upper, zero_point = score_inputs
-
-    # Percent keys for the builder; the published grid length and step bounds scaled to it keep the pair on one grid.
-    pct_values = {frac * 100.0: value for frac, value in percentiles.items()}
-    num_points = len(published_cdf)
-    min_step, max_step = grid_step_constraints(num_points)
-    try:
-        ghost_cdf, _ = generate_pchip_cdf(
-            pct_values,
-            open_upper_bound=open_upper,
-            open_lower_bound=open_lower,
-            upper_bound=upper,
-            lower_bound=lower,
-            zero_point=zero_point,
-            min_step=min_step,
-            max_step=max_step,
-            num_points=num_points,
-        )
-    except (ValueError, RuntimeError):
-        return {"scoreable": False, "reason": "cdf_build_failed"}
 
     try:
         ghost_ls = numeric_log_score(
@@ -308,10 +169,10 @@ def _score_numeric(ghost: dict, record: dict) -> dict:
     returns a dict with ``scoreable``; when False, ``reason`` names the gap. A native-discrete
     grid is mirrored exactly; a continuous question prod integer-snapped is scored as the smooth
     distribution the ghost declared, a documented approximation mildly biased against the ghost
-    on that minority (docs/agentic_gap_fill.md "Scoring the ghosts").
+    on that minority.
     """
     qid = ghost["qid"]
-    percentiles = _numeric_percentiles(ghost)
+    percentiles = ghost_numeric_percentiles(ghost)
     if percentiles is None:
         reason = "legacy_median_only" if ghost["source"] == "legacy" else "no_declared_percentiles"
         return {"qid": qid, "scoreable": False, "reason": reason}
@@ -324,8 +185,14 @@ def _score_numeric(ghost: dict, record: dict) -> dict:
     if score_inputs is None:
         return {"qid": qid, "scoreable": False, "reason": "no_score_inputs"}
 
+    payload = ghost.get("payload", {})
+    tails = {key: payload[key] for key in ("prob_below_lower_bound", "prob_above_upper_bound") if key in payload}
+    ghost_cdf = ghost_cdf_on_published_grid(percentiles, record, stated_tails=tails or None)
+    if ghost_cdf is None:
+        return {"qid": qid, "scoreable": False, "reason": "cdf_build_failed"}
+
     outcome = _paired_numeric_scores(
-        percentiles,
+        ghost_cdf,
         list(published_cdf),
         score_inputs,
         open_lower=bool(record.get("open_lower_bound", False)),
@@ -346,7 +213,7 @@ def _pre_identity(ghost: dict, pre_by_qid: dict[int, dict]) -> bool | None:
     """Whether the concluding ghost is byte-identical to the pre-research dry run.
 
     ``True``/``False`` only when both halves are JSON payloads FROM THE SAME RUN
-    (the two markers serialize through the same ``_summarize_ghost`` path, so dict
+    (the two markers were serialized by the same code path, so dict
     equality IS the byte-identity the split needs). ``None`` when there is nothing
     to compare: no ``GHOST_PRE_JSON`` for this qid, a legacy summary-only ghost
     (the pre marker and the JSON ghost landed in the same merge, so a legacy ghost
@@ -376,8 +243,8 @@ def _json_ghosts_by_qid(records: list[dict] | None) -> dict[int, dict]:
     the same log_prefix ref, so the same map serves every pairing.
     """
     by_qid: dict[int, dict] = {}
-    for qid, record in _latest_ghost_per_qid(records or []).items():
-        normalized = _normalize_json_ghost(record)
+    for qid, record in latest_ghost_per_qid(records or []).items():
+        normalized = normalize_json_ghost(record)
         if normalized is not None:
             by_qid[qid] = normalized
     return by_qid
@@ -396,6 +263,265 @@ def _ghost_and_published_log_scores(ghost: dict, record: dict) -> tuple[float, f
     else:
         row = None
     return None if row is None else (row["ghost_log_score"], row["published_log_score"])
+
+
+def _raw_numeric_pmf_log_score(raw: list, record: dict) -> float | None:
+    if len(raw) < 3 or any(isinstance(mass, bool) for mass in raw):
+        return None
+    try:
+        masses = [float(mass) for mass in raw]
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if any(not math.isfinite(mass) or not 0.0 <= mass <= 1.0 for mass in masses):
+        return None
+    total_mass = math.fsum(masses)
+    if total_mass == 0.0:
+        return None
+    normalized_masses = [mass / total_mass for mass in masses]
+
+    score_inputs = resolve_numeric_record_to_score_inputs(record)
+    if score_inputs is None:
+        return None
+    resolution, lower, upper, zero_point = score_inputs
+    try:
+        return numeric_pmf_log_score(
+            normalized_masses,
+            resolution,
+            lower,
+            upper,
+            open_lower_bound=bool(record.get("open_lower_bound", False)),
+            open_upper_bound=bool(record.get("open_upper_bound", False)),
+            zero_point=zero_point,
+        )
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def _raw_numeric_percentile_log_score(raw: list, record: dict, stated_tails: dict | None) -> float | None:
+    try:
+        declared = {float(percentile): float(value) for percentile, value in raw}
+    except (OverflowError, TypeError, ValueError):
+        return None
+    ghost = {
+        "qid": record.get("post_id"),
+        "qtype": "numeric",
+        "source": "json",
+        "payload": {"declared_percentiles": declared, **(stated_tails or {})},
+    }
+    scored = _score_numeric(ghost, record)
+    return scored["ghost_log_score"] if scored["scoreable"] else None
+
+
+def _raw_forecast_log_score(
+    qtype: str, raw: object, record: dict, *, elicitation: str | None = None, stated_tails: dict | None = None
+) -> float | None:
+    """Score one declared raw value against its resolution."""
+    resolution = record.get("resolution_parsed")
+    if qtype == "binary" and isinstance(resolution, bool) and isinstance(raw, (int, float)):
+        return binary_log_score(float(raw), resolution)
+    if qtype == "multiple_choice" and isinstance(resolution, str):
+        options = record.get("options") or []
+        if resolution not in options or not isinstance(raw, list) or len(raw) != len(options):
+            return None
+        return mc_log_score(raw, options.index(resolution))
+    if qtype not in ("numeric", "date") or not isinstance(raw, list):
+        return None
+    if elicitation == "pmf":
+        return _raw_numeric_pmf_log_score(raw, record)
+    return _raw_numeric_percentile_log_score(raw, record, stated_tails)
+
+
+def _pre_raw_value(qtype: str, payload: dict, record: dict) -> object:
+    if qtype == "pmf":
+        labels = payload["bin_labels"]
+        probabilities = payload["bin_probs"]
+        expected = (
+            ([PMF_BELOW_RANGE_KEY] if record.get("open_lower_bound") else [])
+            + labels
+            + ([PMF_ABOVE_RANGE_KEY] if record.get("open_upper_bound") else [])
+        )
+        folded = {fold_bin_label(label): value for label, value in probabilities.items()}
+        keys = [fold_bin_label(label) for label in expected]
+        if len(folded) != len(probabilities) or len(set(keys)) != len(keys) or set(folded) != set(keys):
+            return None
+        return (
+            ([folded[fold_bin_label(PMF_BELOW_RANGE_KEY)]] if record.get("open_lower_bound") else [0.0])
+            + [folded[fold_bin_label(label)] for label in labels]
+            + ([folded[fold_bin_label(PMF_ABOVE_RANGE_KEY)]] if record.get("open_upper_bound") else [0.0])
+        )
+    if qtype == "binary":
+        return payload.get("prob")
+    if qtype == "multiple_choice":
+        return [payload["option_probs"][option] for option in record.get("options", [])]
+    if qtype in ("numeric", "date"):
+        return [[float(percentile), value] for percentile, value in payload["declared_percentiles"].items()]
+    return None
+
+
+def _select_opus_member(candidates: list[dict]) -> tuple[dict | None, _OpusSkipReason | None]:
+    if any(member.get("forecast_method") == "fallback" for member in candidates):
+        return None, "fallback"
+    if any(
+        member.get("model") == OPUS_FORECASTER_MODEL and member.get("forecast_method") == "single_call"
+        for member in candidates
+    ):
+        return None, "single_call"
+    continuations = [
+        member
+        for member in candidates
+        if member.get("model") == OPUS_FORECASTER_MODEL
+        and member.get("role") == "member"
+        and member.get("forecast_method") == "continuation"
+    ]
+    return (continuations[0], None) if len(continuations) == 1 else (None, "unmatched")
+
+
+def _score_opus_pair(pre: dict, member: dict, record: dict) -> tuple[str, float] | None:
+    qtype = pre["qtype"]
+    pmf = qtype == "pmf" and member.get("elicitation") == "pmf" and member.get("qtype") in ("numeric", "date")
+    if not pmf and qtype != member.get("qtype"):
+        return None
+    try:
+        pre_value = _pre_raw_value(qtype, pre["payload"], record)
+        opus_value = json.loads(member["raw"])
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if pmf:
+        qtype = member["qtype"]
+        if not isinstance(pre_value, list) or not isinstance(opus_value, list) or len(pre_value) != len(opus_value):
+            return None
+    try:
+        tails = json.loads(member["stated_tails"]) if member.get("stated_tails") is not None else None
+    except (TypeError, ValueError):
+        return None
+    pre_score = _raw_forecast_log_score(
+        qtype,
+        pre_value,
+        record,
+        elicitation="pmf" if pmf else None,
+        stated_tails={
+            key: pre["payload"][key]
+            for key in ("prob_below_lower_bound", "prob_above_upper_bound")
+            if key in pre["payload"]
+        },
+    )
+    opus_score = _raw_forecast_log_score(
+        qtype, opus_value, record, elicitation=member.get("elicitation"), stated_tails=tails
+    )
+    if pre_score is None or opus_score is None:
+        return None
+    return qtype, opus_score - pre_score
+
+
+def _members_by_post_run(member_forecasts: list[dict], records: list[dict]) -> dict[tuple[int, str], list[dict]]:
+    ids_by_telemetry_id = QuestionIdMap.from_perf_records(records)
+    members_by_pair: dict[tuple[int, str], list[dict]] = {}
+    for member in member_forecasts:
+        if member.get("role") != "member":
+            continue
+        ids = ids_by_telemetry_id.resolve_marker_record(member)
+        run_id = member.get("run_id")
+        if ids is None or ids.post_id is None or not isinstance(run_id, str):
+            continue
+        members_by_pair.setdefault((ids.post_id, run_id), []).append(member)
+    return members_by_pair
+
+
+def _summarize_opus_tally(tally: _OpusTally) -> dict:
+    type_stats = {
+        qtype: {
+            "n": len(deltas),
+            "mean_delta": mean(deltas),
+            "n_toward": sum(delta > 0 for delta in deltas),
+            "n_away": sum(delta < 0 for delta in deltas),
+            "share_toward": sum(delta > 0 for delta in deltas) / len(deltas),
+        }
+        for qtype, deltas in sorted(tally["by_type"].items())
+    }
+    paired = sum(stats["n"] for stats in type_stats.values())
+    toward = sum(stats["n_toward"] for stats in type_stats.values())
+    away = sum(stats["n_away"] for stats in type_stats.values())
+    all_deltas = [delta for values in tally["by_type"].values() for delta in values]
+    return {
+        "n_paired": paired,
+        "n_toward": toward,
+        "n_away": away,
+        "share_toward": toward / paired if paired else None,
+        "mean_delta": mean(all_deltas) if paired else None,
+        "by_type": type_stats,
+        "unmatched": tally["unmatched"],
+        "fallback": tally["fallback"],
+        "single_call": tally["single_call"],
+        "incomplete_tail_coverage": tally["incomplete_tail_coverage"],
+    }
+
+
+def _latest_pre_markers_per_post_run(records: list[dict]) -> list[dict]:
+    """Keep the latest opening per post and run while retaining malformed markers for unmatched counts."""
+    by_run: dict[str, list[dict]] = {}
+    selected: list[dict] = []
+    for record in records:
+        qid = record.get("qid")
+        run_id = record.get("run_id")
+        if type(qid) is not int or not isinstance(run_id, str):
+            selected.append(record)
+        else:
+            by_run.setdefault(run_id, []).append(record)
+    for batch in by_run.values():
+        selected.extend(latest_ghost_per_qid(batch).values())
+    return selected
+
+
+def _score_opus_continuations(pre_ghosts: list[dict], member_forecasts: list[dict], records: list[dict]) -> dict:
+    """Pair pre-research values with same-run Opus continuation values in raw form."""
+    resolved_records_by_post_id = records_by_post_id(records)
+    members_by_pair = _members_by_post_run(member_forecasts, records)
+    tally: _OpusTally = {
+        "unmatched": 0,
+        "fallback": 0,
+        "single_call": 0,
+        "incomplete_tail_coverage": 0,
+        "by_type": {},
+    }
+    for pre_record in _latest_pre_markers_per_post_run(pre_ghosts):
+        pre = normalize_json_ghost(pre_record)
+        if pre is None or not isinstance(pre.get("run_id"), str):
+            tally["unmatched"] += 1
+            continue
+        candidates = members_by_pair.get((pre["qid"], pre["run_id"]), [])
+        if not candidates:
+            tally["unmatched"] += 1
+            continue
+        continuation, reason = _select_opus_member(candidates)
+        if reason is not None:
+            tally[reason] += 1
+            continue
+        if continuation is None:
+            tally["unmatched"] += 1
+            continue
+        record = resolved_records_by_post_id.get(pre["qid"])
+        incomplete = (
+            record is not None
+            and (record.get("open_lower_bound") or record.get("open_upper_bound"))
+            and continuation.get("qtype") in ("numeric", "date")
+            and continuation.get("elicitation") != "pmf"
+            and (
+                continuation.get("stated_tails") is None
+                or (record.get("open_lower_bound") and "prob_below_lower_bound" not in pre["payload"])
+                or (record.get("open_upper_bound") and "prob_above_upper_bound" not in pre["payload"])
+            )
+        )
+        scored_pair = _score_opus_pair(pre, continuation, record) if record is not None else None
+        if scored_pair is None:
+            tally["unmatched"] += 1
+            continue
+        if incomplete:
+            tally["incomplete_tail_coverage"] += 1
+            continue
+        qtype, delta = scored_pair
+        tally["by_type"].setdefault(qtype, []).append(delta)
+
+    return _summarize_opus_tally(tally)
 
 
 def _sign_test_p(n_pos: int, n_neg: int) -> float | None:
@@ -503,7 +629,7 @@ def _count_qtypes(selected: dict[int, dict]) -> dict[str, int]:
     """How many of the ghosts to score carry each question type, before the join.
 
     The inventory is what makes a date ghost visible at all: the residual dataset excludes
-    date questions by decision (FUTURE.md, Mantic section), so a date ghost never finds a
+    date questions by decision (backlog task-26 "Mantic, awaiting live data"), so a date ghost never finds a
     record to join and would otherwise be indistinguishable from a question still waiting
     on its resolution.
     """
@@ -576,6 +702,7 @@ def join_and_score(
     *,
     pre_ghosts: list[dict] | None = None,
     v1_ghosts: list[dict] | None = None,
+    member_forecasts: list[dict] | None = None,
 ) -> dict:
     """Join the latest ghost per qid to resolved records and compute paired log-score deltas.
 
@@ -589,15 +716,16 @@ def join_and_score(
     sub-question id, so keying on it would make every join silently miss. Group posts collapse
     their sub-questions to one record per post on both sides, a limitation of the post-level ref.
     """
-    records_by_post_id = {r.get("post_id"): r for r in records}
-    selected = _select_ghost_per_qid(json_ghosts, legacy_ghosts)
+    ambiguous_ids = ambiguous_post_ids(records)
+    post_id_records = records_by_post_id(records)
+    selected = select_ghost_per_qid(json_ghosts, legacy_ghosts)
     pre_by_qid = _json_ghosts_by_qid(pre_ghosts)
     post_by_qid = _json_ghosts_by_qid(json_ghosts)
     tally = _GhostScoreTally(pre_by_qid=pre_by_qid)
 
     n_joined = 0
     for qid, ghost in selected.items():
-        record = records_by_post_id.get(qid)
+        record = post_id_records.get(qid)
         if record is None:
             continue
         n_joined += 1
@@ -605,11 +733,13 @@ def join_and_score(
 
     return {
         # delta = post minus pre: what v2's own research did to the driver, the instrument for v2.
-        "pre_post": paired_same_run_read(pre_by_qid, post_by_qid, records_by_post_id),
+        "pre_post": paired_same_run_read(pre_by_qid, post_by_qid, post_id_records),
+        "opus_continuation": _score_opus_continuations(pre_ghosts or [], member_forecasts or [], records),
         # delta = with-v1 minus plain: v1's marginal value on the same driver, the mirror read for v1.
-        "v1_pairs": paired_same_run_read(post_by_qid, _json_ghosts_by_qid(v1_ghosts), records_by_post_id),
+        "v1_pairs": paired_same_run_read(post_by_qid, _json_ghosts_by_qid(v1_ghosts), post_id_records),
         "n_ghosts": len(selected),
         "n_joined": n_joined,
+        "n_ambiguous_posts": len(ambiguous_ids),
         "n_scored": tally.n_scored,
         "source_counts": _count_sources(selected),
         "qtype_counts": _count_qtypes(selected),
@@ -645,12 +775,13 @@ def _inventory_lines(summary: dict) -> list[str]:
     if qtype_counts:
         lines.append("  by type: " + _counts_inline(qtype_counts))
     lines.append(f"Joined to resolved-question dataset: {summary['n_joined']}")
+    lines.append(f"Ambiguous group posts excluded from post-id joins: {summary['n_ambiguous_posts']}")
     if summary["joined_without_scorer"]:
         lines.append("  joined but no scorer for the type: " + _counts_inline(summary["joined_without_scorer"]))
     if qtype_counts.get("date"):
         lines.append(
             "  date ghosts cannot be scored yet: the residual dataset excludes date questions by decision "
-            "(FUTURE.md, Mantic section)"
+            '(backlog task-26 "Mantic, awaiting live data")'
         )
     return lines
 
@@ -731,7 +862,7 @@ def render_report(summary: dict) -> str:
     """Human-readable summary. A positive mean delta = ghost out-scores published."""
     lines = ["=== Ghost-forecast scoring (gap-fill v2 ghost vs published) ===", *_inventory_lines(summary)]
     if summary["n_scored"] == 0:
-        lines.append("Scored ghosts: n=0 — waiting on resolutions (v2 live in prod 2026-07-21; expected today).")
+        lines.append("Scored concluding ghosts: n=0; these markers were retired at the agent-forecaster merge.")
     else:
         lines.append(f"Scored ghosts: {summary['n_scored']}")
     for qtype in ("binary", "multiple_choice", "numeric"):
@@ -750,6 +881,27 @@ def render_report(summary: dict) -> str:
             lines.append(f"    - {reason}: {count}")
     lines.extend(_pre_identity_lines(summary))
     lines.extend(_same_driver_read_lines(summary))
+    for model, counts in summary.get("prior_coverage", {}).items():
+        lines.append(
+            f"Private estimates across all research attempts by {model}  "
+            + " ".join(f"{key}={count}" for key, count in sorted(counts.items()))
+        )
+    opus = summary["opus_continuation"]
+    lines.append(
+        "Pre-research forecast vs Opus continuation (same question and run; both raw, pre-clamp values): "
+        f"paired={opus['n_paired']} unmatched={opus['unmatched']} fallback={opus['fallback']} "
+        f"single_call={opus['single_call']} incomplete_tail_coverage={opus['incomplete_tail_coverage']}"
+    )
+    if opus["n_paired"]:
+        lines.append(
+            f"  moved toward outcome={opus['n_toward']}/{opus['n_paired']} "
+            f"({opus['share_toward']:.1%}); mean score change={opus['mean_delta']:+.4f}"
+        )
+        for qtype, stats in opus["by_type"].items():
+            lines.append(
+                f"    {qtype}: n={stats['n']} moved toward={stats['n_toward']}/{stats['n']} "
+                f"({stats['share_toward']:.1%}); mean score change={stats['mean_delta']:+.4f}"
+            )
     return "\n".join(lines)
 
 
@@ -761,7 +913,7 @@ def _load_records(perf_json: str | None, tournament: str | None) -> list[dict]:
         return records
     if tournament:
         # Confirm the host is the real Metaculus before the token-sending pull.
-        verify_metaculus_api_identity()
+        verify_metaculus_api_identity(pacer=REQUEST_PACER)
         logger.info(f"Building performance dataset from tournament '{tournament}' (read-only Metaculus pull)...")
         return build_performance_dataset(tournament=tournament)
     logger.warning("No --perf-json or --tournament given; reporting ghost inventory only (nothing to score against).")
@@ -769,7 +921,9 @@ def _load_records(perf_json: str | None, tournament: str | None) -> list[dict]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Score gap-fill v2 ghost forecasts vs published on resolutions.")
+    parser = argparse.ArgumentParser(
+        description="Score pre-research forecasts, Opus continuations and historical ghosts."
+    )
     parser.add_argument("--archive-dir", default="backtests/telemetry_archive", help="Telemetry archive dir")
     parser.add_argument("--perf-json", default=None, help="Pre-built performance-analysis dataset JSON")
     parser.add_argument("--tournament", default=None, help="Live read-only pull for this tournament slug (free)")
@@ -781,14 +935,27 @@ def main() -> None:
     json_ghosts = load_marker_records(Path(args.archive_dir), "ghost_forecast_json")
     legacy_ghosts = load_marker_records(Path(args.archive_dir), "ghost_forecast")
     pre_ghosts = load_marker_records(Path(args.archive_dir), "ghost_pre_json")
+    member_forecasts = load_marker_records(Path(args.archive_dir), "member_forecast")
     v1_ghosts = load_marker_records(Path(args.archive_dir), "ghost_forecast_v1_json")
     logger.info(
         f"Loaded {len(json_ghosts)} ghost_forecast_json + {len(legacy_ghosts)} legacy ghost_forecast "
-        f"+ {len(pre_ghosts)} ghost_pre_json + {len(v1_ghosts)} ghost_forecast_v1_json record(s) from {args.archive_dir}"
+        f"+ {len(pre_ghosts)} ghost_pre_json + {len(v1_ghosts)} ghost_forecast_v1_json "
+        f"+ {len(member_forecasts)} member_forecast record(s) from {args.archive_dir}"
     )
 
     records = _load_records(args.perf_json, args.tournament)
-    summary = join_and_score(json_ghosts, legacy_ghosts, records, pre_ghosts=pre_ghosts, v1_ghosts=v1_ghosts)
+    summary = join_and_score(
+        json_ghosts,
+        legacy_ghosts,
+        records,
+        pre_ghosts=pre_ghosts,
+        v1_ghosts=v1_ghosts,
+        member_forecasts=member_forecasts,
+    )
+    coverage: dict[str, Counter[str]] = {}
+    for attempt in load_marker_records(Path(args.archive_dir), "research_session"):
+        coverage.setdefault(attempt["model"], Counter())[attempt["pre"]] += 1
+    summary["prior_coverage"] = coverage
     print(render_report(summary))
 
     if args.output:

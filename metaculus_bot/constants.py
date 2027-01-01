@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import UTC, date, datetime, timedelta
+from typing import Final, NamedTuple
 
 from metaculus_bot.config import load_environment
 from metaculus_bot.time_utils import _as_utc
@@ -32,13 +33,16 @@ MANTIC_HOST: str = "competitions.mantic.com"
 MANTIC_SITE_URL: str = f"https://{MANTIC_HOST}"
 MANTIC_API_BASE_URL: str = f"{MANTIC_SITE_URL}/api"
 MANTIC_TOURNAMENT_ID: str = "series-2"
-MANTIC_TOURNAMENT_END_DATE: str = "2026-12-16"  # forecasting_end_date on project 5 (API-verified 2026-09-24)
+MANTIC_TOURNAMENT_END_DATE: str = "2027-01-20"  # forecasting_end_date on project 5 (API-verified 2026-11-19)
 # Mantic advertises `next` past the last page. Receipt: docs/constants.md "MANTIC_FETCH_QUESTION_CEILING".
 MANTIC_FETCH_QUESTION_CEILING: int = 500
 # The bot's own account (``nostreambot-bot``, ``/api/users/81/``): an unauthenticated read has no ``my_forecasts``.
 MANTIC_BOT_USER_ID: int = 81
 # Scored against a fixed 0.05 reference. Receipt: docs/constants.md "MANTIC_OUT_OF_RANGE_TAIL_FLOOR".
 MANTIC_OUT_OF_RANGE_TAIL_FLOOR: float = 0.05
+# Least mass beyond each open bound on a published Metaculus aggregate. Receipt: docs/constants.md
+# "METACULUS_OUT_OF_RANGE_TAIL_FLOOR".
+METACULUS_OUT_OF_RANGE_TAIL_FLOOR: float = 0.02
 
 # The hosts we publish to are research self-references. Receipt: docs/constants.md "METACULUS_HOST".
 METACULUS_HOST: str = "metaculus.com"
@@ -47,6 +51,12 @@ QUESTION_PLATFORM_HOSTS: tuple[str, ...] = (METACULUS_HOST, MANTIC_HOST)
 # Data-contract tokens: add, never re-spell. Receipt: docs/constants.md "PLATFORM_METACULUS".
 PLATFORM_METACULUS: str = "metaculus"
 PLATFORM_MANTIC: str = "mantic"
+
+# Model slugs pinned for the offline cross-pollination experiment. Receipt: docs/constants.md "Cross-pollination bench models".
+CROSS_POLLINATION_BENCH_HAIKU_MODEL: str = "anthropic/claude-haiku-5.5"
+CROSS_POLLINATION_BENCH_SONNET_MODEL: str = "anthropic/claude-sonnet-5.5"
+CROSS_POLLINATION_BENCH_DEEPSEEK_MODEL: str = "deepseek/deepseek-v4.1-flash-1017"
+CROSS_POLLINATION_BENCH_GLM_MODEL: str = "z-ai/glm-5.3-flash"
 
 
 def gemini_use_donated_openrouter_key() -> bool:
@@ -57,8 +67,8 @@ def gemini_use_donated_openrouter_key() -> bool:
     (``"false"`` / ``"0"`` / ``"no"``) forces personal-key-only routing. Read at call time
     (not import) so workflow env changes take effect without re-importing.
 
-    The ``gemini-3.1-pro-preview`` forecaster slot is PINNED to the personal key regardless,
-    and this toggle does not touch the google-genai grounded-search provider. Both
+    The ``gemini-4-argon`` forecaster, ``gemini-4-carbon`` and ``gemini-3.1-pro-preview`` are PINNED to the
+    personal key regardless, and this toggle does not touch the google-genai grounded-search provider. Both
     exceptions, with their receipts: docs/constants.md "gemini_use_donated_openrouter_key".
     """
     return env_flag_enabled(GEMINI_USE_DONATED_OPENROUTER_KEY_ENV, default=True)
@@ -186,15 +196,14 @@ load_environment()  # early, so ASKNEWS_* values are read correctly at import ti
 
 DEFAULT_MAX_CONCURRENT_RESEARCH: int = 6  # conservative for AskNews; adjust after observing rate limits
 
-BENCHMARK_BATCH_SIZE: int = 4  # modest, to balance concurrency against provider rate limits
 
-# One budget per section, trimmed before assembly. Receipt: docs/constants.md "FORECASTS_SECTION_CHAR_LIMIT".
+# Standalone section caps for explicit `trim_section` callers; published comments use COMMENT_CHAR_LIMIT once.
 FORECASTS_SECTION_CHAR_LIMIT: int = 89_999
 RESEARCH_SECTION_CHAR_LIMIT: int = 44_999
 SUMMARY_SECTION_CHAR_LIMIT: int = 13_999
 COMMENT_CHAR_LIMIT: int = 149_999
 
-RESEARCH_PROVIDER_ENV: str = "RESEARCH_PROVIDER"  # auto|asknews|exa|perplexity|openrouter, case-insensitive
+RESEARCH_PROVIDER_ENV: str = "RESEARCH_PROVIDER"  # auto|asknews|none, case-insensitive
 
 # A URL list here replaces cli.py's EXAMPLE_QUESTIONS. Receipt: docs/constants.md "TEST_QUESTIONS_OVERRIDE_ENV".
 TEST_QUESTIONS_OVERRIDE_ENV: str = "TEST_QUESTIONS_OVERRIDE"
@@ -205,8 +214,8 @@ OAI_ANTH_OPENROUTER_KEY_ENV: str = "OAI_ANTH_OPENROUTER_KEY"
 ASKNEWS_CLIENT_ID_ENV: str = "ASKNEWS_CLIENT_ID"
 ASKNEWS_SECRET_ENV: str = "ASKNEWS_SECRET"  # noqa: S105  # env var NAME, not a credential
 EXA_API_KEY_ENV: str = "EXA_API_KEY"
-PERPLEXITY_API_KEY_ENV: str = "PERPLEXITY_API_KEY"
 METACULUS_TOKEN_ENV: str = "METACULUS_TOKEN"  # noqa: S105  # env var NAME, not a credential
+PERSONAL_ANTHROPIC_KEY_ENV: str = "PERSONAL_ANT_KEY"
 MANTIC_TOKEN_ENV: str = "MANTIC_TOKEN"  # noqa: S105  # env var NAME, not a credential; personal, never donated
 # Master switch; a Mantic run sets it false and fails shut. Receipt: docs/constants.md "donated_openrouter_key_enabled".
 DONATED_OPENROUTER_KEY_ENABLED_ENV: str = "DONATED_OPENROUTER_KEY_ENABLED"
@@ -274,6 +283,9 @@ ASKNEWS_MAX_RPS: float = max(0.1, _float_env("ASKNEWS_MAX_RPS", 0.8))
 
 ASKNEWS_MAX_TRIES: int = max(1, _int_env("ASKNEWS_MAX_TRIES", 3))
 ASKNEWS_BACKOFF_SECS: float = max(0.0, _float_env("ASKNEWS_BACKOFF_SECS", 2.0))
+# The SDK's APIError.code for an empty monthly wallet. Receipt: docs/constants.md "ASKNEWS_OUT_OF_CREDITS_CODE".
+ASKNEWS_OUT_OF_CREDITS_CODE: int = 402001
+ASKNEWS_OUT_OF_CREDITS_REASON: str = "out_of_credits"
 # Above the whole two-phase retry envelope. Receipt: docs/constants.md "ASKNEWS_WALL_TIMEOUT".
 ASKNEWS_WALL_TIMEOUT: int = 300
 
@@ -332,7 +344,7 @@ EXTREME_CALL_HIGH: float = 0.95
 THIN_PUBLISH_BINARY_FLOOR: float = EXTREME_CALL_LOW
 THIN_PUBLISH_BINARY_CEIL: float = EXTREME_CALL_HIGH
 
-# A no-op on our output under ft 0.2.92's PredictedOptionList validator. Receipt: docs/constants.md "MC_PROB_MIN".
+# Our own floor; ft's PredictedOptionList only enforces 0.001. Receipt: docs/constants.md "MC_PROB_MIN".
 MC_PROB_MIN: float = 0.01
 MC_PROB_MAX: float = 0.99
 
@@ -385,15 +397,6 @@ NATIVE_SEARCH_VERBOSITY_ENV: str = "NATIVE_SEARCH_VERBOSITY"
 NATIVE_SEARCH_VERBOSITY_DEFAULT: str = "low"
 NATIVE_SEARCH_MAX_RESULTS: int = 20  # web options passed to the OpenRouter plugins
 NATIVE_SEARCH_CONTEXT_SIZE: str = "high"  # "low", "medium", "high"
-
-# --- Perplexity (fallback research provider; dormant while AskNews wins the ladder) ---
-
-# One constant; the two call sites drifted apart. Receipt: docs/constants.md "PERPLEXITY_RESEARCH_MODEL".
-PERPLEXITY_RESEARCH_MODEL: str = "perplexity/sonar-reasoning-pro"
-PERPLEXITY_RESEARCH_MODEL_VIA_OPENROUTER: str = f"openrouter/{PERPLEXITY_RESEARCH_MODEL}"
-
-# Both call sites had NO wall bound at all. Receipt: docs/constants.md "PERPLEXITY_WALL_TIMEOUT".
-PERPLEXITY_WALL_TIMEOUT: float = 300.0
 
 # --- Resolution-Source Fetcher (Tier 1) ---
 
@@ -504,7 +507,7 @@ RESOLUTION_SOURCE_IMPERSONATE_ENABLED_ENV: str = "RESOLUTION_SOURCE_IMPERSONATE_
 # A spent budget still gets a token attempt. Receipt: docs/constants.md "RESOLUTION_SOURCE_MIN_HOP_TIMEOUT_S".
 RESOLUTION_SOURCE_MIN_HOP_TIMEOUT_S: float = 0.5
 # Pinned, not the floating "chrome" alias. Receipt: docs/constants.md "IMPERSONATE_BROWSER_TARGET".
-IMPERSONATE_BROWSER_TARGET: str = "chrome146"
+IMPERSONATE_BROWSER_TARGET: Final = "chrome146"
 # --- Wayback Machine snapshots ---
 
 # The one free route whose egress is not ours. Receipt: docs/constants.md "Wayback Machine snapshots".
@@ -535,8 +538,9 @@ GEMINI_SEARCH_MODEL_ENV: str = "GEMINI_SEARCH_MODEL"
 GOOGLE_API_KEY_ENV: str = "GOOGLE_API_KEY"
 # OpenRouter Gemini routing only. Receipt: docs/constants.md "GEMINI_USE_DONATED_OPENROUTER_KEY_ENV".
 GEMINI_USE_DONATED_OPENROUTER_KEY_ENV: str = "GEMINI_USE_DONATED_OPENROUTER_KEY"
-# Verified live on the native SDK 2026-09-03. Receipt: docs/constants.md "GEMINI_SEARCH_DEFAULT_MODEL".
-GEMINI_SEARCH_DEFAULT_MODEL: str = "gemini-3.8-flash"
+# gemini-4-hydrogen -> gemini-helium 2026-12-18; thinking levels unchanged. Receipt: docs/constants.md
+# "GEMINI_SEARCH_DEFAULT_MODEL".
+GEMINI_SEARCH_DEFAULT_MODEL: str = "gemini-helium"
 # 6 min: a 10-round AFC chain takes 150-200 s. Receipt: docs/constants.md "GEMINI_SEARCH_TIMEOUT".
 GEMINI_SEARCH_TIMEOUT: int = 360
 # Per-call wall for resolving all cited search links; use the remaining search wall. Receipt: docs/constants.md "GEMINI_SEARCH_LINK_RESOLVE_TIMEOUT_S".
@@ -550,55 +554,53 @@ GEMINI_SEARCH_HTTP_ATTEMPTS: int = 2
 GAP_FILL_V2_READER_THINKING_LEVEL: str = "low"
 GAP_FILL_V2_READER_HTTP_ATTEMPTS: int = 2
 
-# --- Second-pass gap-fill ---
-
-# Analyzer then parallel resolvers, failing soft to first-pass research alone.
-GAP_FILL_ENABLED_ENV: str = "GAP_FILL_ENABLED"
-# Non-grounded decomposition under a tight wall. terra->sol (GPT-6, no Terra successor) 2026-09-22.
-# gpt-6-sol -> gpt-6.1-sol 2026-09-29; request settings unchanged.
-# Receipt: docs/constants.md "GAP_FILL_ANALYZER_MODEL".
-GAP_FILL_ANALYZER_MODEL: str = "openrouter/openai/gpt-6.1-sol"
-# 5 -> 4 on 2026-07-20; do NOT go below 4. Receipt: docs/constants.md "GAP_FILL_MAX_GAPS".
-GAP_FILL_MAX_GAPS: int = 4
-GAP_FILL_ANALYZER_TIMEOUT: int = 120  # tight, so a hung analyzer cannot hold a research slot
-# Headroom over the request timeout. Receipt: docs/constants.md "GAP_FILL_ANALYZER_WALL_TIMEOUT".
-GAP_FILL_ANALYZER_WALL_TIMEOUT: int = 135
-GAP_FILL_MIN_RESEARCH_CHARS: int = 200  # under this every provider likely soft-failed
-# Moved off grounded Gemini 2026-06-25; sol->terra 2026-07-20; terra->sol (GPT-6, no Terra successor)
-# 2026-09-22; gpt-6-sol -> gpt-6.1-sol 2026-09-29. Receipt: docs/constants.md "GAP_FILL_RESOLVER_MODEL".
-GAP_FILL_RESOLVER_MODEL: str = "openai/gpt-6.1-sol"
-GAP_FILL_RESOLVER_REASONING_EFFORT: str = "low"
-
 # --- Agentic gap-fill v2 (bounded research loop) ---
 
-# A bounded loop, concurrent with v1 and soft-failing to "". Receipt: docs/agentic_gap_fill.md.
+# The bounded research loop is optional and soft-fails to "". Receipt: docs/agentic_gap_fill.md.
 GAP_FILL_V2_ENABLED_ENV: str = "GAP_FILL_V2_ENABLED"
 GAP_FILL_IMAGE_MAX_SOURCE_PIXELS: int = 25_000_000
 GAP_FILL_IMAGE_MAX_EDGE: int = 2048
 GAP_FILL_IMAGE_MAX_PIXELS: int = 2_000_000
 GAP_FILL_IMAGE_MAX_BYTES: int = 2 * 1024 * 1024
-GAP_FILL_IMAGE_MAX_VIEWS: int = 4
-GAP_FILL_IMAGE_MAX_LEADS: int = 3
-GAP_FILL_IMAGE_LEADS_MAX_CHARS: int = 1000
+GAP_FILL_IMAGE_MAX_VIEWS: int = 8
+GAP_FILL_IMAGE_MAX_PER_CALL: int = 4
+GAP_FILL_IMAGE_TIMEOUT_S: float = 70.0
+GAP_FILL_IMAGE_RESULT_RESERVE_S: float = 1.0
+GAP_FILL_INITIAL_RESOLUTION_IMAGE_MAX: int = 3
+GAP_FILL_IMAGE_MAX_LEADS: int = 8
+GAP_FILL_IMAGE_LEADS_MAX_CHARS: int = 8007
+GAP_FILL_IMAGE_LEADS_MIN_PAGE_SHARE: float = 0.75
 GAP_FILL_IMAGE_METADATA_MAX_CHARS: int = 160
 GAP_FILL_V2_TOOL_BUDGET_LINE_RESERVE_CHARS: int = 512
-# terra-low won the blind 5-arm replay eval 2026-07-17; terra->sol (GPT-6, no Terra successor)
-# 2026-09-22; gpt-6-sol -> gpt-6.1-sol 2026-09-29, effort default unchanged at low.
-# Receipt: docs/constants.md "GAP_FILL_V2_DRIVER_MODEL".
-GAP_FILL_V2_DRIVER_MODEL: str = os.getenv("GAP_FILL_V2_DRIVER_MODEL") or "openai/gpt-6.1-sol"
-GAP_FILL_V2_DRIVER_EFFORT: str = os.getenv("GAP_FILL_V2_DRIVER_EFFORT") or "low"
-# A wrong id, or a robots-gated host, kills the rung silently. Receipt: docs/constants.md "GAP_FILL_V2_READER_MODEL".
-GAP_FILL_V2_READER_MODEL: str = os.getenv("GAP_FILL_V2_READER_MODEL") or "gemini-3.8-flash"
-# Raised with the W2 ambition floor 2026-07-21. Receipt: docs/constants.md "GAP_FILL_V2_MAX_TOOL_CALLS".
-GAP_FILL_V2_MAX_TOOL_CALLS: int = _int_env("GAP_FILL_V2_MAX_TOOL_CALLS", 30)
-# Inside v1's worst-case envelope. Receipt: docs/constants.md "GAP_FILL_V2_WALL_DEADLINE".
-GAP_FILL_V2_WALL_DEADLINE: float = _float_env("GAP_FILL_V2_WALL_DEADLINE", 540.0)
-# Under this, only the conclude tool is accepted, forcing a wrap-up inside the wall deadline.
+
+
+class GapFillDriverConfig(NamedTuple):
+    model: str
+    effort: str
+    max_tool_calls: int
+    wall_deadline_s: float
+
+
+GAP_FILL_V2_RESEARCH_MARGIN_S = 5.0
+GAP_FILL_V2_FALLBACK_CONFIG = GapFillDriverConfig("openai/gpt-6.1-terra", "low", 30, 540.0)
+GAP_FILL_V2_DEFAULT_CONFIG = GapFillDriverConfig(
+    os.getenv("GAP_FILL_V2_DRIVER_MODEL") or "anthropic/claude-opus-5.6",
+    os.getenv("GAP_FILL_V2_DRIVER_EFFORT") or "high",
+    _int_env("GAP_FILL_V2_MAX_TOOL_CALLS", 50),
+    _float_env("GAP_FILL_V2_WALL_DEADLINE", 540.0),
+)
+GAP_FILL_V2_REVERT_TO_TERRA_ENV = "GAP_FILL_V2_REVERT_TO_TERRA"
+GAP_FILL_V2_DRIVER_MODEL = GAP_FILL_V2_DEFAULT_CONFIG.model
+GAP_FILL_V2_DRIVER_EFFORT = GAP_FILL_V2_DEFAULT_CONFIG.effort
+GAP_FILL_V2_MAX_TOOL_CALLS = GAP_FILL_V2_DEFAULT_CONFIG.max_tool_calls
+GAP_FILL_V2_WALL_DEADLINE = GAP_FILL_V2_DEFAULT_CONFIG.wall_deadline_s
+# Requests the loop may have open at one site. Receipt: docs/constants.md "GAP_FILL_V2_REQUESTS_PER_HOST".
+GAP_FILL_V2_REQUESTS_PER_HOST: int = 2
+GAP_FILL_V2_READER_MODEL: str = os.getenv("GAP_FILL_V2_READER_MODEL") or GEMINI_SEARCH_DEFAULT_MODEL
+# Reserve the last part of the research window for writing the report.
 GAP_FILL_V2_CONCLUDE_THRESHOLD: float = _float_env("GAP_FILL_V2_CONCLUDE_THRESHOLD", 90.0)
 # The JS-wall heuristic that escalates plain HTTP to headless Chromium; tools.py consumes it.
 GAP_FILL_V2_MIN_CONTENT_CHARS: int = _int_env("GAP_FILL_V2_MIN_CONTENT_CHARS", 500)
-# Independent of v1's cap; v2 gaps share one tool budget. Receipt: docs/constants.md "GAP_FILL_V2_MAX_GAPS".
-GAP_FILL_V2_MAX_GAPS: int = _int_env("GAP_FILL_V2_MAX_GAPS", 4)
 
 # --- Financial Data Provider ---
 FINANCIAL_DATA_ENABLED_ENV: str = "FINANCIAL_DATA_ENABLED"
@@ -618,8 +620,16 @@ FINANCIAL_VARIANCE_RATIO_MIN_RETURNS: int = 120
 FINANCIAL_FRED_VINTAGE_PRINTS: int = 4
 # Unbounded before, and the executor is shared. Receipt: docs/constants.md "MAX_FINANCIAL_IDENTIFIERS".
 MAX_FINANCIAL_IDENTIFIERS: int = 12
+# Bounds retries for yfinance's SQLite timezone-cache lock within the known-API call deadline.
+YAHOO_SQLITE_CACHE_MAX_ATTEMPTS: int = 3
+YAHOO_SQLITE_CACHE_RETRY_DELAY_S: float = 0.1
 
-# --- SEC EDGAR client (research/sec_edgar.py; standalone, not yet a ladder rung) ---
+# FRED and ALFRED stall requests that carry a spoofed browser identity. Receipt: docs/constants.md "PROJECT_USER_AGENT".
+PROJECT_USER_AGENT: str = "nostreambot-metaculus-bot/1.0 (https://github.com/No-Stream/nostreambot-metaculus-bot)"
+# Wikimedia asks automated clients to identify themselves and their HTTP library. Receipt: docs/constants.md "WIKIMEDIA_USER_AGENT".
+WIKIMEDIA_USER_AGENT: str = f"{PROJECT_USER_AGENT} aiohttp"
+
+# --- SEC EDGAR client (research/sec_edgar.py; known-API ladder rung) ---
 
 # Unset means the client refuses to dial: no anonymous User-Agent. Receipt: docs/constants.md "SEC_EDGAR_CONTACT_EMAIL_ENV".
 SEC_EDGAR_CONTACT_EMAIL_ENV: str = "SEC_EDGAR_CONTACT_EMAIL"
@@ -634,6 +644,15 @@ SEC_EDGAR_MAX_RESPONSE_BYTES: int = 16 * 1024 * 1024
 
 # Caps one stuck forecaster at a loud drop. Receipt: docs/constants.md "FORECASTER_SOFT_DEADLINE".
 FORECASTER_SOFT_DEADLINE: int = 600
+
+# Sol's single numeric forecast took 72.5 s in the probe in docs/roster_history.md.
+MANTIC_FALLBACK_RESERVE_S: float = 150.0
+PYTHON_TIMEOUT_S: float = 120.0
+PYTHON_DISPATCH_GRACE_S: float = 5.0
+CONTINUATION_MAX_PYTHON_CALLS: int = 5
+CONTINUATION_MAX_STEPS: int = 6
+PYTHON_OUTPUT_LIMIT: int = 8000
+KNOWN_API_CSV_MAX_ROWS: int = 100_000
 
 # 1 since 2026-07-20; drops stay CI-visible. Receipt: docs/constants.md "MIN_FORECASTERS_TO_PUBLISH".
 MIN_FORECASTERS_TO_PUBLISH: int = 1
@@ -652,7 +671,7 @@ WALL_CLOCK_STACKING_MIN_BUDGET: int = 90
 # Held back so the PREDICTION POST can still land. Receipt: docs/constants.md "PUBLISH_RESERVE_SECONDS".
 PUBLISH_RESERVE_SECONDS: int = 60
 
-# Exactly the full pipeline's configured worst case. Receipt: docs/constants.md "TIME_BUDGET_FAST_PATH_THRESHOLD".
+# Close-aware degraded-path cutoff. Receipt: docs/constants.md "TIME_BUDGET_FAST_PATH_THRESHOLD".
 TIME_BUDGET_FAST_PATH_THRESHOLD: int = 1815
 
 # Below ~5 minutes nothing lands, so intake forfeits. Receipt: docs/constants.md "TIME_BUDGET_MIN_VIABLE_S".
@@ -681,23 +700,6 @@ CRUX_SOFT_DEADLINE: int = 180
 # Matches the summarizer's litellm per-request timeout. Receipt: docs/constants.md "SUMMARIZER_WALL_TIMEOUT".
 SUMMARIZER_WALL_TIMEOUT: int = 300
 
-# --- Benchmark driver tuning ---
-HEARTBEAT_INTERVAL: int = 60
-FETCH_RETRY_BACKOFFS: list[int] = [5, 15]
-TYPE_MIX: tuple[float, float, float] = (0.5, 0.25, 0.25)  # (binary, numeric, multiple_choice)
-FETCH_PACING_SECONDS: int = 2
-
-# =============================================================================
-# BACKTEST SETTINGS
-# =============================================================================
-BACKTEST_DEFAULT_RESOLVED_AFTER: str = "2025-12-01"
-BACKTEST_DEFAULT_TOURNAMENT: str = "fall-aib-2025"
-BACKTEST_DEFAULT_MIN_FORECASTERS: int = 40
-BACKTEST_OVERFETCH_RATIO: int = 3
-# Saturated backtest-only screen, cheapest capable tier. luna->GPT-6 luna 2026-09-22.
-# Receipt: docs/constants.md "LEAKAGE_DETECTOR_MODEL".
-LEAKAGE_DETECTOR_MODEL: str = "openrouter/openai/gpt-6-luna"
-
 # --- Per-type stacking gates ---
 
 # All three default DISABLED; numeric is evidence-backed. Receipt: docs/constants.md "BINARY_STACKING_ENABLED_ENV".
@@ -710,8 +712,9 @@ NUMERIC_STACKING_ENABLED_ENV: str = "NUMERIC_STACKING_ENABLED"
 # Hard-disabled under is_benchmarking. Receipt: docs/constants.md "PREDICTION_MARKETS_ENABLED_ENV".
 PREDICTION_MARKETS_ENABLED_ENV: str = "PREDICTION_MARKETS_ENABLED"
 
-# 150 is the ranked pipeline's 131.5 s worst case plus margin. Receipt: docs/constants.md "PREDICTION_MARKET_TIMEOUT".
-PREDICTION_MARKET_TIMEOUT: float = float(os.environ.get("PREDICTION_MARKET_TIMEOUT", "150.0"))
+# 210 is the ranked pipeline's 193.0 s worst case plus 17 s margin.
+# Receipt: docs/constants.md "PREDICTION_MARKET_TIMEOUT".
+PREDICTION_MARKET_TIMEOUT: float = float(os.environ.get("PREDICTION_MARKET_TIMEOUT", "210.0"))
 
 # --- Ranked market retrieval (the two LLM stages and the catalogue pull) ---
 
@@ -721,11 +724,11 @@ MARKET_QUERY_AUTHOR_BACKOFFS: tuple[float, ...] = (1.0,)
 MARKET_RANKER_WALL_TIMEOUT: float = 60.0
 MARKET_RANKER_BACKOFFS: tuple[float, ...] = ()
 
-# KALSHI_PAGE_SLEEP_S is measured on the value itself. Receipt: docs/constants.md "KALSHI_CATALOGUE_WALL_TIMEOUT".
-KALSHI_CATALOGUE_WALL_TIMEOUT: float = 40.0
-KALSHI_PAGE_SLEEP_S: float = 0.25
-KALSHI_PREFETCH_EVENT_LIMIT: int = 20_000
-KALSHI_PREFETCH_MAX_PAGES: int = 120
+# The open-events catalogue grew by about 70 events/day. Capacity and wall receipt: docs/constants.md.
+KALSHI_CATALOGUE_WALL_TIMEOUT: float = 90.0
+KALSHI_PAGE_SLEEP_S: float = 0.1
+KALSHI_PREFETCH_EVENT_LIMIT: int = 30_000
+KALSHI_PREFETCH_MAX_PAGES: int = 150
 
 # --- Time-Series Anchor Provider (Phase B) ---
 
@@ -758,3 +761,129 @@ RAW_RESEARCH_LOG_DIR_ENV: str = "RAW_RESEARCH_LOG_DIR"
 RAW_RESEARCH_LOG_DIR_DEFAULT: str = "run_logs"
 # Beyond this a payload becomes a truncation marker. Receipt: docs/constants.md "RAW_RESEARCH_MAX_PAYLOAD_CHARS".
 RAW_RESEARCH_MAX_PAYLOAD_CHARS: int = 200_000
+
+# Live OpenRouter model/endpoint metadata checked 2026-11-08. Combined reasoning
+# and visible output. Explicit limits avoid lower, provider-dependent defaults.
+OPENROUTER_OUTPUT_TOKEN_LIMIT: int = 128_000  # Current OpenAI and Anthropic production slots.
+
+BACKTEST_REPORT_BOOTSTRAP_RESAMPLES: int = 5_000
+BACKTEST_REPORT_MAX_INLINE_LIST: int = 12
+BACKTEST_REPORT_ENSEMBLE_MISSING_STATUS: str = "missing_or_unscored"
+BACKTEST_REPORT_PROMPT_TRIM_SEED: int = 20261201
+BACKTEST_REPORT_CROSS_POLLINATION_SEED: int = 20261125
+# Sync-mode calls in flight at once; the invocation budget reserves spend for each one before it is sent.
+BACKTEST_SYNC_CONCURRENCY: int = 16
+
+# The paired research-protocol bench is experiment-only. Receipt: docs/constants.md "RESEARCH_PROTOCOL_BENCH_EFFORT".
+RESEARCH_PROTOCOL_BENCH_CAP_MULTIPLE = 4
+RESEARCH_PROTOCOL_BENCH_LONG_CONTEXT = {CROSS_POLLINATION_BENCH_HAIKU_MODEL: (100_000, 5.0)}
+RESEARCH_PROTOCOL_BENCH_EFFORT: str = "high"
+RESEARCH_PROTOCOL_BENCH_EVIDENCE_PASSAGE_MAX_CHARS: int = 1600
+RESEARCH_PROTOCOL_BENCH_EVIDENCE_MIN_WORD_CHARS: int = 2
+RESEARCH_PROTOCOL_BENCH_EVIDENCE_SHORT_LABEL_WORD_CHARS: int = 5
+RESEARCH_PROTOCOL_BENCH_EVIDENCE_MARKUP_RESERVE_CHARS: int = 2000
+RESEARCH_PROTOCOL_BENCH_MAX_GAPS: int = 4
+RESEARCH_PROTOCOL_BENCH_MAX_PLAN_NUDGES: int = 2
+RESEARCH_PROTOCOL_BENCH_MAX_CONCLUDE_REJECTIONS: int = 2
+RESEARCH_PROTOCOL_BENCH_FETCH_FLOOR: int = 2
+RESEARCH_PROTOCOL_BENCH_FETCH_MIN_CHARS: int = 200
+RESEARCH_PROTOCOL_BENCH_NOWCAST_QIDS: frozenset[int] = frozenset(
+    {46433, 46524, 46891, 47016, 47022, 47025, 47078, 47087}
+)
+RESEARCH_PROTOCOL_BENCH_EFFECT_PRIOR_SD = 100.0
+RESEARCH_PROTOCOL_BENCH_OFFSET_PRIOR_SD = 100.0
+RESEARCH_PROTOCOL_BENCH_NOISE_PRIOR_SD = 150.0
+RESEARCH_PROTOCOL_BENCH_ORDER_SEED: int = 20261218
+
+
+# =============================================================================
+# MODEL-ABILITY FIT: when each ensemble member was released, and whether it is a small or fast tier
+# =============================================================================
+# Read by the model-ability fit's trend and tier terms. Receipt: docs/constants.md "MODEL_RELEASES".
+class ModelRelease(NamedTuple):
+    released: date
+    tier: str
+    source: str
+
+
+FLAGSHIP_TIER: str = "flagship"
+SMALL_TIER: str = "small or fast"
+
+
+OPENROUTER_LISTING: str = "OpenRouter catalog created date (keyless read 2026-12-04)"
+MODEL_RELEASES: dict[str, ModelRelease] = {
+    "o3": ModelRelease(date(2025, 4, 16), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "claude-sonnet-4": ModelRelease(date(2025, 5, 22), SMALL_TIER, "Claude 4 launch; secondary (Opper, PromptLayer)"),
+    "qwen3-235b-a22b-thinking-2507": ModelRelease(
+        date(2025, 7, 25), FLAGSHIP_TIER, "secondary (gradually.ai, LLM Gateway)"
+    ),
+    "gpt-5": ModelRelease(date(2025, 8, 7), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "kimi-k2-0905": ModelRelease(
+        date(2025, 9, 5), FLAGSHIP_TIER, "secondary (LLM Stats, DataLearner); Wikipedia says 9 Sep"
+    ),
+    "grok-4-fast": ModelRelease(
+        date(2025, 9, 20), SMALL_TIER, "Engadget 2025-09-20 on xAI's announcement; others 19-22 Sep"
+    ),
+    "claude-sonnet-4.5": ModelRelease(date(2025, 9, 29), SMALL_TIER, OPENROUTER_LISTING),
+    "gpt-5.1": ModelRelease(date(2025, 11, 13), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "gemini-3-pro-preview": ModelRelease(date(2025, 11, 18), FLAGSHIP_TIER, "Wikipedia, Gemini 3; secondary"),
+    "grok-4.1-fast": ModelRelease(
+        date(2025, 11, 19), SMALL_TIER, "xAI announcement per VentureBeat and GIGAZINE; secondary"
+    ),
+    "claude-opus-4.5": ModelRelease(date(2025, 11, 24), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "gpt-5.2": ModelRelease(date(2025, 12, 10), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "gemini-3-flash-preview": ModelRelease(date(2025, 12, 17), SMALL_TIER, OPENROUTER_LISTING),
+    "claude-opus-4.6": ModelRelease(date(2026, 2, 4), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "gemini-3.1-pro-preview": ModelRelease(date(2026, 2, 19), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "gpt-5.4": ModelRelease(date(2026, 3, 5), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "claude-opus-4.7": ModelRelease(date(2026, 4, 16), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "gpt-5.5": ModelRelease(date(2026, 4, 24), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "grok-4.3": ModelRelease(date(2026, 4, 30), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "claude-opus-4.8": ModelRelease(date(2026, 5, 27), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "claude-fable-5": ModelRelease(date(2026, 6, 9), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "grok-4.5": ModelRelease(date(2026, 7, 8), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "gpt-5.6-sol": ModelRelease(date(2026, 7, 9), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "claude-opus-5.5": ModelRelease(date(2026, 9, 22), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "gpt-6-sol": ModelRelease(date(2026, 9, 22), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "gpt-6.1-sol": ModelRelease(date(2026, 9, 29), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "gemini-4-argon": ModelRelease(date(2026, 10, 13), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "claude-fable-5.2": ModelRelease(date(2026, 11, 9), FLAGSHIP_TIER, OPENROUTER_LISTING),
+    "claude-opus-5.6": ModelRelease(
+        date(2026, 12, 21), FLAGSHIP_TIER, "OpenRouter catalog created date (keyless read 2026-12-21)"
+    ),
+}
+
+TS_ANCHOR_WINDOW_RESOLUTION_GRACE_DAYS: int = 7
+
+# Bulk open-data files. Receipt: docs/constants.md "RESEARCH_FILE_BYTES, RESEARCH_PAGE_FILE_BYTES, ...".
+RESEARCH_FILE_BYTES = 512 * 1024**2
+RESEARCH_PAGE_FILE_BYTES = 64 * 1024**2
+RESEARCH_INPUT_BYTES = 1024 * 1024**2
+RESEARCH_DOWNLOAD_TIMEOUT_S: float = 60.0
+RESEARCH_WORK_BYTES = 128 * 1024**2
+PYTHON_MEMORY_BYTES = 2 * 1024**3
+
+RESEARCH_LEAK_INTERNAL_TOOLS = frozenset({"private_forecast", "set_research_plan", "record_findings", "conclude"})
+RESEARCH_LEAK_HOSTS = (
+    *QUESTION_PLATFORM_HOSTS,
+    "forecast.agenticlearning.ai",
+    "llmodds.com",
+    "vortavor.com",
+    "asturna.com",
+    "metaforecast.org",
+    "gjopen.com",
+    "goodjudgment.com",
+    "infer-pub.com",
+    "inferforecast.com",
+)
+RESEARCH_LEAK_ATTRIBUTION = (
+    r"\b(?:metaculus|mantic|metaforecast|good\s*judg(?:e)?ment(?: open)?|gjopen|futureeval|bot tournament|"
+    r"(?-i:INFER)|community\s+(?:forecast|prediction|estimate|median)s?|[\d,]+\s+forecasters|"
+    r"crowd\s+(?:estimate|forecast(?:ing)?|odds|probabilit(?:y|ies)|prediction)s?|forecasting\s+(?:agent|bot)s?|"
+    r"submitted\s+p50|latest\s+estimate)\b"
+)
+RESEARCH_LEAK_SHINGLE_WORDS = 6
+RESEARCH_LEAK_MIN_SHINGLES = 2
+RESEARCH_LEAK_AUDIT_OUTPUT_TOKENS = 2048
+RESEARCH_LEAK_AUDIT_CHUNK_CHARS = 32_000
+STATUS_MARKET_EXCLUDED = "excluded_market"

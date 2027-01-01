@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from metaculus_bot.comment.markers import STACKER_SKIP_REASONS
+from metaculus_bot.comment.markers import EXPLANATION_DETAIL_UNKNOWN_MARKER, STACKER_SKIP_REASONS
 from scripts.telemetry.markers import (
     MARKER_SPECS,
     coerce_value,
@@ -35,7 +35,8 @@ GAP_FILL_V2_LINE = (
     "steps=7 tool_calls=9 searches=4 fetches=3 rendered=1 reads=2 dup_tool_calls=0 deadline_hit=False "
     "concluded_early=True wall_s=312.44 findings=5 pending_leads=1 lint_rejections=0 "
     "provenance_rejections=1 quote_mismatch_warnings=2 plan_gaps=3 plan_skipped=False "
-    "conclude_gate_rejections=1 error=None"
+    "conclude_gate_rejections=1 python_calls=2 cache_read_tokens=101 cache_write_tokens=202 "
+    "fallback_config=False error=None"
 )
 # Verbatim from research/agentic/loop.py:_log_completion; error= alone tells this crash from a healthy idle run.
 GAP_FILL_V2_CRASHED_LINE = (
@@ -338,6 +339,10 @@ class TestGapFillV2:
         assert rec["conclude_gate_rejections"] == 1
         # error= (added 2026-07-23) coerces "None" to Python None on a healthy run.
         assert rec["error"] is None
+        assert rec["python_calls"] == 2
+        assert rec["cache_read_tokens"] == 101
+        assert rec["cache_write_tokens"] == 202
+        assert rec["fallback_config"] is False
 
     def test_crashed_run_carries_error_repr(self):
         """A v2 crash and a legitimate idle run emit byte-identical counters; only error= tells them apart, which
@@ -856,6 +861,11 @@ NUMERIC_DEGENERATE_DECLARATION_UNLABELLED_LINE = (
     "NUMERIC_DEGENERATE_DECLARATION: question=77 model=unknown n_unique=1 "
     "span=1.5e-06 value_eps=1e-07 spread_applied=false"
 )
+NUMERIC_STATED_TAIL_LINE = (
+    "2026-11-24 23:07:17,044 - metaculus_bot.forecaster_runners - INFO - "
+    "NUMERIC_STATED_TAIL: question=77 model=openrouter/openai/gpt-5.6-sol bound=lower "
+    "stated=0.15 status=used dropped_percentiles=2 resulting_mass=0.150000"
+)
 NUMERIC_AGGREGATE_GRID_MISMATCH_LINE = (
     "2026-08-25 23:07:17,044 - metaculus_bot.numeric.utils - WARNING - "
     "NUMERIC_AGGREGATE_GRID_MISMATCH: question=44620 model_index=2 got_points=201 expected_points=11 "
@@ -933,6 +943,53 @@ class TestNumericDegenerateDeclaration:
         assert rec["model"] == "unknown"
         # %.6g renders this sub-epsilon span in exponent form, which the unit-mismatch guard judges as a number.
         assert rec["span"] == pytest.approx(1.5e-06)
+
+
+class TestNumericStatedTail:
+    def test_fields(self) -> None:
+        rec = _parse_one(NUMERIC_STATED_TAIL_LINE)
+        assert rec["marker"] == "numeric_stated_tail"
+        assert rec["model"] == "openrouter/openai/gpt-5.6-sol"
+        assert rec["bound"] == "lower"
+        assert rec["stated"] == pytest.approx(0.15)
+        assert rec["status"] == "used"
+        assert rec["dropped_percentiles"] == 2
+        assert rec["resulting_mass"] == pytest.approx(0.15)
+
+    def test_question_ref_is_a_question_id(self) -> None:
+        rec = _parse_one(NUMERIC_STATED_TAIL_LINE)
+        assert rec["qid"] == 77
+        assert rec["qid_kind"] == "question_id"
+
+    @pytest.mark.parametrize(
+        ("stated", "status", "resulting_mass", "expected_stated"),
+        [
+            ("none", "missing", "0.001000", None),
+            ("invalid-token", "invalid", "0.001000", "invalid-token"),
+            ("0.9", "clamped", "0.800000", 0.9),
+        ],
+    )
+    def test_upper_tail_outcomes(
+        self, stated: str, status: str, resulting_mass: str, expected_stated: float | str | None
+    ) -> None:
+        line = NUMERIC_STATED_TAIL_LINE.replace("bound=lower", "bound=upper").replace(
+            "stated=0.15 status=used dropped_percentiles=2 resulting_mass=0.150000",
+            f"stated={stated} status={status} dropped_percentiles=0 resulting_mass={resulting_mass}",
+        )
+        rec = _parse_one(line)
+        assert rec["bound"] == "upper"
+        assert rec["stated"] == expected_stated
+        assert rec["status"] == status
+        assert rec["dropped_percentiles"] == 0
+        assert rec["resulting_mass"] == pytest.approx(float(resulting_mass))
+
+    def test_each_open_side_is_harvested(self) -> None:
+        harvested = parse_log_text(
+            "\n".join([NUMERIC_STATED_TAIL_LINE, NUMERIC_STATED_TAIL_LINE.replace("bound=lower", "bound=upper")]),
+            **_META,
+        )
+        assert [rec["bound"] for rec in harvested["numeric_stated_tail"]] == ["lower", "upper"]
+        assert [rec["seq"] for rec in harvested["numeric_stated_tail"]] == [0, 1]
 
 
 class TestNumericAggregateGridMismatch:
@@ -1243,6 +1300,12 @@ RESOLUTION_SOURCE_FETCH_DIGEST_FALLBACK_LINE = (
     PFX + "RESOLUTION_SOURCE_FETCH: question=44554 url=https://www.bls.gov/news.release/empsit.nr0.htm "
     "status=ok http=200 embeds=none passages_returned=0 passages_grounded=0 fallback_used=True"
 )
+RESOLUTION_SOURCE_FETCH_DIGEST_OUTCOME_LINE = (
+    PFX + "RESOLUTION_SOURCE_FETCH: question=44554 url=https://www.bls.gov/news.release/empsit.nr0.htm "
+    "status=no_resolving_content http=200 embeds=none reason=no_matching_passage route=direct "
+    "passages_returned=0 passages_grounded=0 fallback_used=False "
+    "digest_outcome=valid_empty digest_scope=prefiltered_windows"
+)
 # Every optional tail group at once, in the documented order; the spec's positional groups make this order the contract.
 RESOLUTION_SOURCE_FETCH_FULL_TAIL_LINE = (
     PFX + "RESOLUTION_SOURCE_FETCH: question=44211 url=https://www.cbp.gov/newsroom/stats "
@@ -1404,6 +1467,11 @@ class TestResolutionSourceFetch:
         assert rec["passages_grounded"] == 4
         assert rec["fallback_used"] is False
 
+    def test_digest_outcome_and_scope_are_parsed_from_the_tail(self):
+        rec = _parse_one(RESOLUTION_SOURCE_FETCH_DIGEST_OUTCOME_LINE)
+        assert rec["digest_outcome"] == "valid_empty"
+        assert rec["digest_scope"] == "prefiltered_windows"
+
     def test_a_digest_fallback_parses_without_a_route(self):
         """The three sit after every earlier optional group, so a line carrying them and no route cannot mis-claim."""
         rec = _parse_one(RESOLUTION_SOURCE_FETCH_DIGEST_FALLBACK_LINE)
@@ -1420,6 +1488,8 @@ class TestResolutionSourceFetch:
             assert rec.get("passages_returned") is None
             assert rec.get("passages_grounded") is None
             assert rec.get("fallback_used") is None
+            assert rec.get("digest_outcome") is None
+            assert rec.get("digest_scope") is None
 
     def test_every_optional_tail_group_parses_together_in_the_documented_order(self):
         """The spec ships ahead of its emitter, so this line is the order the emitter must follow: a digest
@@ -2022,6 +2092,10 @@ class TestHtmlCommentMarkers:
         assert rec["marker"] == "stacker_outcome"
         assert rec["outcome"] == "primary"
 
+    def test_stacker_outcome_conditional_mean_fallback(self):
+        rec = _parse_one("<!-- STACKER_OUTCOME=fallback_base_mean -->")
+        assert rec["outcome"] == "fallback_base_mean"
+
     def test_stacker_outcome_skipped_config_off(self):
         """The longer literal must win over its "skipped" prefix in the alternation."""
         rec = _parse_one("<!-- STACKER_OUTCOME=skipped_config_off -->")
@@ -2052,6 +2126,11 @@ class TestHtmlCommentMarkers:
         rec = _parse_one("<!-- TOOLS_USED=false -->")
         assert rec["marker"] == "tools_used"
         assert rec["value"] is False
+
+    def test_explanation_detail(self):
+        rec = _parse_one(EXPLANATION_DETAIL_UNKNOWN_MARKER)
+        assert rec["marker"] == "explanation_detail"
+        assert rec["value"] == "unknown"
 
 
 class TestQidKindAcrossMarkers:
@@ -2291,6 +2370,10 @@ MEMBER_FORECAST_BINARY_LINE = (
     PFX + "MEMBER_FORECAST: question=44874 model=openrouter/google/gemini-3.1-pro-preview role=member qtype=binary "
     "raw=0.005 published=0.02"
 )
+MEMBER_FORECAST_CONTINUATION_LINE = (
+    PFX + "MEMBER_FORECAST: question=44874 model=openrouter/anthropic/claude-opus-5.5 role=member qtype=binary "
+    "raw=0.42 published=0.42 forecast_method=continuation cache_read_tokens=31 cache_write_tokens=47"
+)
 MEMBER_FORECAST_MC_LINE = (
     PFX + "MEMBER_FORECAST: question=45189 model=openrouter/openai/gpt-5.6-sol role=member qtype=multiple_choice "
     "raw=[0.9,0.005,0.095] published=[0.891,0.01,0.099]"
@@ -2342,6 +2425,12 @@ class TestMemberForecast:
         rec = _parse_one(MEMBER_FORECAST_BINARY_LINE)
         assert rec["qid"] == 44874
         assert rec["qid_kind"] == "question_id"
+
+    def test_continuation_cache_usage_is_recorded(self):
+        rec = _parse_one(MEMBER_FORECAST_CONTINUATION_LINE)
+        assert rec["forecast_method"] == "continuation"
+        assert rec["cache_read_tokens"] == 31
+        assert rec["cache_write_tokens"] == 47
 
     def test_does_not_collide_with_the_thin_publish_floor_raw_field(self):
         """Both specs spell a field `raw`; the per-spec raw_fields keeps this one verbatim without turning the
@@ -3515,7 +3604,7 @@ class TestGeminiGroundingDensity:
         assert _parse_one(GEMINI_UNGROUNDED_LINE)["marker"] == "gemini_ungrounded_suppressed"
 
 
-# Verbatim from gemini_search.py:_check_attributions; see docs/telemetry_markers.md "GEMINI_UNSUPPORTED_ATTRIBUTION".
+# Retired 2026-12-21; old logs still carry it. See docs/telemetry_markers.md "GEMINI_UNSUPPORTED_ATTRIBUTION".
 GEMINI_UNSUPPORTED_ATTRIBUTION_LINE = (
     PFX + "GEMINI_UNSUPPORTED_ATTRIBUTION: question=44953 tagged=2 unsupported=1 groups=2 labels=7 generic=3"
 )

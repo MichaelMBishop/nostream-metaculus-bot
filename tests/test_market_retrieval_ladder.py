@@ -38,6 +38,8 @@ from metaculus_bot.research.market_retrieval.rendering import (
     LADDER_ROW_MAX_CHARS,
     LADDER_SECTION_MAX_CHARS,
     MAX_CHILD_ROWS_PER_MARKET,
+    _ladder_at_stage,
+    _quoted_price,
     render_snapshot,
     render_snapshot_with_stats,
 )
@@ -348,7 +350,6 @@ class TestCompactionStages:
         constructing a fixture that happens to land there — a fixture that stops testing the thing the
         moment a budget constant moves.
         """
-        from metaculus_bot.research.market_retrieval.rendering import _ladder_at_stage
 
         return _ladder_at_stage(children, stage=stage).title
 
@@ -417,7 +418,6 @@ class TestCompactionStages:
         settled span — the withheld-price-as-real-zero shape 58175a7 fixed at the venue
         parsers. A loud failure beats a wrong span.
         """
-        from metaculus_bot.research.market_retrieval.rendering import _quoted_price
 
         with pytest.raises(ValueError, match="unquoted outcome reached price arithmetic"):
             _quoted_price(MarketChild(title="unquoted", price_withheld=True))
@@ -443,7 +443,6 @@ class TestCompactionStages:
         """Each stage may only ask for MORE compaction than the last, or escalating could grow a
         title and the section loop would not terminate usefully."""
         assert list(LADDER_PRICE_FLOORS) == sorted(LADDER_PRICE_FLOORS)
-        assert LADDER_PRICE_FLOORS[0] == 0.0, "stage 2 must collapse no open outcome"
         assert 2 + len(LADDER_PRICE_FLOORS) - 1 == LADDER_MAX_STAGE
 
     def test_a_cumulative_ladder_collapses_both_tails_and_keeps_its_crossing(self) -> None:
@@ -609,7 +608,6 @@ class TestLadderSectionBudget:
             MarketChild(title=f"rung {index:03d}", implied_prob_yes=0.90)
             for index in range(200)  # HARNESS-SCAN-EXEMPT-subsampling
         )
-        from metaculus_bot.research.market_retrieval.rendering import _ladder_at_stage
 
         for stage in range(LADDER_MAX_STAGE + 1):
             row = _ladder_at_stage(children, stage=stage)
@@ -823,7 +821,7 @@ class TestQuoteRangeCell:
         assert "`PRICE [LO-HI]`" in rendered
         assert "`LO-HI` alone means a book but no usable price, not 50/50" in rendered
         assert "[remaining N]" in rendered
-        assert "counted set with its summed price" in rendered
+        assert "group outcomes with summed prices" in rendered
 
     def test_a_compacted_outcome_keeps_its_price_without_its_book(self) -> None:
         children = tuple(

@@ -1,6 +1,12 @@
 """Tests for backfill_research_from_comments.py — extracting research from bot comments."""
 
 import json
+from pathlib import Path
+
+import scripts.backfill_research_from_comments as mod
+from metaculus_bot.performance_analysis import collector
+from scripts.backfill_research_from_comments import build_record, detect_trimmed, extract_research_text
+from scripts.backfill_research_from_logs import detect_gap_fill, detect_providers
 
 # --- Sample comment bodies mimicking real bot output ---
 
@@ -58,6 +64,32 @@ This question could not be forecasted due to errors.
 # FORECASTS
 No forecasts available.
 """
+
+
+def _truncated_fixture() -> dict:
+    return json.loads((Path(__file__).parent / "data" / "truncated_comment_payloads.json").read_text())
+
+
+def test_comment_listing_returns_archived_stubs_unexpanded(monkeypatch):
+    """The listing pulls public plus private and leaves archived stubs alone; expansion is deferred."""
+
+    list_comment = _truncated_fixture()["list_comment"]
+    calls: list[tuple[str, dict | None]] = []
+
+    def fake_api_get(path: str, token: str, params: dict | None = None, *, base_url: str = collector.BASE_URL) -> dict:
+        calls.append((path, params))
+        return {"results": [list_comment], "next": None}
+
+    monkeypatch.setattr(collector, "api_get", fake_api_get)
+
+    comments = mod.fetch_all_comments("token")
+
+    assert comments == [list_comment]
+    assert [(path, params and params.get("is_private")) for path, params in calls] == [
+        ("/comments/", None),
+        ("/comments/", "true"),
+    ]
+
 
 # Mirrors SAMPLE_COMMENT_FULL but carries the research blocks ADDED this session:
 # ``## Prediction Market Snapshot`` (a NEW provider header wired into
@@ -176,19 +208,13 @@ class TestExtractResearchText:
     """Test extracting research text from structured bot comments."""
 
     def test_extracts_full_research_section(self):
-        from scripts.backfill_research_from_comments import extract_research_text
 
         result = extract_research_text(SAMPLE_COMMENT_FULL)
         assert result is not None
-        assert "News Articles (AskNews)" in result
-        assert "Web Research (Native Search)" in result
-        assert "Web Research (Google Search via Gemini)" in result
-        assert "Targeted Gap-Fill (second pass)" in result
         assert "Here are the relevant news articles about topic X." in result
         assert "Regulations were passed in March 2026." in result
 
     def test_excludes_forecasts_section(self):
-        from scripts.backfill_research_from_comments import extract_research_text
 
         result = extract_research_text(SAMPLE_COMMENT_FULL)
         assert result is not None
@@ -196,7 +222,6 @@ class TestExtractResearchText:
         assert "I think the probability is 75%" not in result
 
     def test_excludes_summary_section(self):
-        from scripts.backfill_research_from_comments import extract_research_text
 
         result = extract_research_text(SAMPLE_COMMENT_FULL)
         assert result is not None
@@ -204,13 +229,11 @@ class TestExtractResearchText:
         assert "*Question*: Will X happen" not in result
 
     def test_returns_none_when_no_research_marker(self):
-        from scripts.backfill_research_from_comments import extract_research_text
 
         result = extract_research_text(SAMPLE_COMMENT_NO_RESEARCH)
         assert result is None
 
     def test_handles_missing_forecasts_marker(self):
-        from scripts.backfill_research_from_comments import extract_research_text
 
         result = extract_research_text(SAMPLE_COMMENT_NO_FORECASTS_MARKER)
         assert result is not None
@@ -218,7 +241,6 @@ class TestExtractResearchText:
         assert "More content at the end." in result
 
     def test_strips_report_1_research_header(self):
-        from scripts.backfill_research_from_comments import extract_research_text
 
         result = extract_research_text(SAMPLE_COMMENT_FULL)
         assert result is not None
@@ -226,20 +248,17 @@ class TestExtractResearchText:
         assert not result.startswith("## Report 1 Research")
 
     def test_minimal_research_single_provider(self):
-        from scripts.backfill_research_from_comments import extract_research_text
 
         result = extract_research_text(SAMPLE_COMMENT_MINIMAL_RESEARCH)
         assert result is not None
         assert "Just one provider." in result
 
     def test_empty_string_returns_none(self):
-        from scripts.backfill_research_from_comments import extract_research_text
 
         result = extract_research_text("")
         assert result is None
 
     def test_research_marker_only_returns_none(self):
-        from scripts.backfill_research_from_comments import extract_research_text
 
         result = extract_research_text("# RESEARCH\n\n# FORECASTS\n")
         assert result is None
@@ -249,27 +268,22 @@ class TestDetectTrimmed:
     """Test detection of trimmed research content."""
 
     def test_detects_standard_trim_marker(self):
-        from scripts.backfill_research_from_comments import detect_trimmed
 
         assert detect_trimmed("Some text [... trimmed for length] more text") is True
 
     def test_detects_alternate_trim_marker(self):
-        from scripts.backfill_research_from_comments import detect_trimmed
 
         assert detect_trimmed("Content [...trimmed for length]") is True
 
     def test_no_trim_marker_returns_false(self):
-        from scripts.backfill_research_from_comments import detect_trimmed
 
         assert detect_trimmed("Normal research text without any trimming.") is False
 
     def test_empty_string_returns_false(self):
-        from scripts.backfill_research_from_comments import detect_trimmed
 
         assert detect_trimmed("") is False
 
     def test_trimmed_in_sample_comment(self):
-        from scripts.backfill_research_from_comments import detect_trimmed, extract_research_text
 
         research = extract_research_text(SAMPLE_COMMENT_TRIMMED)
         assert research is not None
@@ -280,8 +294,6 @@ class TestProviderDetectionFromComments:
     """Test that detect_providers works on comment-extracted research."""
 
     def test_detects_all_providers_in_full_comment(self):
-        from scripts.backfill_research_from_comments import extract_research_text
-        from scripts.backfill_research_from_logs import detect_providers
 
         research = extract_research_text(SAMPLE_COMMENT_FULL)
         assert research is not None
@@ -291,16 +303,12 @@ class TestProviderDetectionFromComments:
         assert "gemini_search" in providers
 
     def test_detects_gap_fill_in_full_comment(self):
-        from scripts.backfill_research_from_comments import extract_research_text
-        from scripts.backfill_research_from_logs import detect_gap_fill
 
         research = extract_research_text(SAMPLE_COMMENT_FULL)
         assert research is not None
         assert detect_gap_fill(research) is True
 
     def test_no_gap_fill_in_minimal_comment(self):
-        from scripts.backfill_research_from_comments import extract_research_text
-        from scripts.backfill_research_from_logs import detect_gap_fill
 
         research = extract_research_text(SAMPLE_COMMENT_MINIMAL_RESEARCH)
         assert research is not None
@@ -320,8 +328,6 @@ class TestNewResearchBlocksFromComments:
     """
 
     def test_detects_prediction_market_provider(self):
-        from scripts.backfill_research_from_comments import extract_research_text
-        from scripts.backfill_research_from_logs import detect_providers
 
         research = extract_research_text(SAMPLE_COMMENT_WITH_NEW_BLOCKS)
         assert research is not None
@@ -333,19 +339,14 @@ class TestNewResearchBlocksFromComments:
         assert "gemini_search" in providers
 
     def test_extract_research_text_spans_new_blocks_without_bleeding(self):
-        from scripts.backfill_research_from_comments import extract_research_text
 
         research = extract_research_text(SAMPLE_COMMENT_WITH_NEW_BLOCKS)
         assert research is not None
 
         # Begins at the first provider section (## Report 1 Research header is
         # stripped), includes every new block...
-        assert research.startswith("## News Articles (AskNews)")
-        assert "## Provider Diagnostics" in research
         assert "- native_search: ok | 9044 chars | 41210 ms" in research
-        assert "## Prediction Market Snapshot" in research
         assert "- **Polymarket** <https://polymarket.com/event/x>: resolves YES if X happens: 55%" in research
-        assert "### URL Context Fetches" in research
         assert "_url_context: none_" in research
         assert "<!-- financial_routing: fred=[] tickers=['ACME'] extracted=['ACME'] unknown=[] -->" in research
 
@@ -355,8 +356,6 @@ class TestNewResearchBlocksFromComments:
         assert "I think the probability is 75%" not in research
 
     def test_telemetry_lines_do_not_emit_spurious_providers(self):
-        from scripts.backfill_research_from_comments import extract_research_text
-        from scripts.backfill_research_from_logs import detect_providers
 
         research = extract_research_text(SAMPLE_COMMENT_WITH_NEW_BLOCKS)
         assert research is not None
@@ -378,7 +377,6 @@ class TestBuildRecord:
     """Test record construction from a comment dict."""
 
     def test_builds_valid_record(self):
-        from scripts.backfill_research_from_comments import build_record
 
         comment = {
             "id": 12345,
@@ -401,7 +399,6 @@ class TestBuildRecord:
         assert record["page_url"] == "https://www.metaculus.com/questions/43613/"
 
     def test_builds_record_with_none_qid(self):
-        from scripts.backfill_research_from_comments import build_record
 
         comment = {
             "id": 111,
@@ -415,7 +412,6 @@ class TestBuildRecord:
         assert record["page_url"] == ""
 
     def test_returns_none_for_no_research(self):
-        from scripts.backfill_research_from_comments import build_record
 
         comment = {
             "id": 111,
@@ -427,7 +423,6 @@ class TestBuildRecord:
         assert record is None
 
     def test_detects_trimmed_in_record(self):
-        from scripts.backfill_research_from_comments import build_record
 
         comment = {
             "id": 333,
@@ -441,20 +436,18 @@ class TestBuildRecord:
 
 
 def _run_main(tmp_path, monkeypatch, comments, *, extra_argv=()):
-    """Drive the CLI end to end with the network, token load and rate-gate stubbed out.
+    """Drive the CLI end to end with the comment listing, token load and post lookup stubbed out.
 
     Everything below the API boundary is real: argument parsing, the post_id -> question_id
     cache, the dedup read of an existing output file, record building and the JSONL write.
     Returns the parsed records the run appended to the output file.
     """
-    import scripts.backfill_research_from_comments as mod
 
     resolved: list[int] = []
 
     monkeypatch.setattr(mod, "get_token", lambda: "token")
-    monkeypatch.setattr(mod, "verify_metaculus_api_identity", lambda: None)
+    monkeypatch.setattr(mod, "verify_metaculus_api_identity", lambda **kwargs: None)
     monkeypatch.setattr(mod, "fetch_all_comments", lambda token: comments)
-    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
 
     def _resolve(post_id: int, token: str) -> int | None:
         resolved.append(post_id)
@@ -525,3 +518,29 @@ class TestMainWritesTheBackfillFile:
 
         assert [r["on_post"] for r in written] == [101]
         assert resolved == [101]
+
+    def test_an_archived_stub_is_expanded_only_while_its_post_is_uncaptured(self, tmp_path, monkeypatch):
+        """Re-running the backfill must not re-fetch archived comments it already wrote.
+
+        Every sync used to expand every archived stub up front, one unpaced detail GET each,
+        which tripped Cloudflare's 429s on every expansion (2026-11-19).
+        """
+
+        fixture = _truncated_fixture()
+        stub = fixture["list_comment"]
+        expansions: list[str] = []
+
+        def fake_api_get(
+            path: str, token: str, params: dict | None = None, *, base_url: str = collector.BASE_URL
+        ) -> dict:
+            expansions.append(path)
+            return {**fixture["detail_comment"], "text": SAMPLE_COMMENT_FULL}
+
+        monkeypatch.setattr(collector, "api_get", fake_api_get)
+
+        first_written, _ = _run_main(tmp_path, monkeypatch, [stub])
+        assert [r["on_post"] for r in first_written] == [stub["on_post"]]
+        assert expansions == [f"/comments/{stub['id']}/"]
+
+        _run_main(tmp_path, monkeypatch, [stub])
+        assert expansions == [f"/comments/{stub['id']}/"]

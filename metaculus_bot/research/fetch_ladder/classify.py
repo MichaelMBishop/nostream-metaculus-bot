@@ -11,14 +11,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
 
 import aiohttp
+import pypdf
 import trafilatura
+from lxml import html as lxml_html
+from lxml.etree import ParserError as LxmlParserError
 
 from metaculus_bot.constants import (
     DOCUMENT_TEXT_MAX_PAGES,
@@ -40,6 +44,7 @@ from metaculus_bot.research.fetch_ladder.verdict import (
     DocumentVerdict,
     PageExtraction,
     content_share,
+    is_reading,
     looks_like_page_chrome,
 )
 from metaculus_bot.research.http_fetch import (
@@ -54,6 +59,7 @@ from metaculus_bot.research.http_fetch import (
     unreadable_data_embed_providers,
 )
 from metaculus_bot.research.image_leads import extract_image_leads
+from metaculus_bot.research.raw_log import record_source_capture
 from metaculus_bot.research.resolution_body_text import strip_html_tags
 from metaculus_bot.research.resolution_chart_data import render_inline_chart_data
 from metaculus_bot.research.resolution_fetch_result import (
@@ -67,9 +73,26 @@ from metaculus_bot.research.resolution_fetch_result import (
     server_header_token,
     vacuous_body_status,
 )
-from metaculus_bot.research.source_documents import ParsedSource, SourceReadError, parse_source
+from metaculus_bot.research.source_documents import ParsedSource, SourceReadError, local_source_kind, parse_source
+from metaculus_bot.research.source_presentation import source_text
+from metaculus_bot.research.wayback import document_base_url
+from metaculus_bot.research.workspace import workspace
 
 logger = logging.getLogger(__name__)
+
+_HTML_PARSER_VERSION = f"trafilatura {trafilatura.__version__}; repository classify._classify_html_body"
+_SOURCE_PARSER_VERSION = "repository parse_source"
+
+_CONSENT_VENDOR_RE = re.compile(
+    r"(?:cookieyes|cookiebot|onetrust|ot-sdk|trustarc|quantcast|qc-cmp|didomi|iubenda|termly|(?:^|[\s_-])cky(?:[-_\s]|$))",
+    re.IGNORECASE,
+)
+_CONSENT_CONTAINER_RE = re.compile(
+    r"(?:cookie[-_\s]?(?:consent|preferences|banner|notice|dialog|modal|popup)|"
+    r"consent[-_\s]?(?:banner|notice|dialog|modal|popup|preferences)|"
+    r"privacy[-_\s]?(?:choices|consent|preferences)|cmp[-_\s]?(?:container|wrapper|banner))",
+    re.IGNORECASE,
+)
 
 
 def _extract_main_text(body: bytes | str, url: str, *, favor_precision: bool = False) -> str | None:
@@ -96,6 +119,47 @@ def _extract_main_text(body: bytes | str, url: str, *, favor_precision: bool = F
     if not out or not out.strip():
         return None
     return out
+
+
+def _strip_consent_widgets(html_text: str) -> str | None:
+    """Remove named consent-manager subtrees, leaving authored page content intact.
+
+    ``None`` means no identified consent DOM was present, allowing the caller to retain its
+    original bytes and charset detection. Broad cookie language is never a removal signal:
+    real pages about cookies commonly discuss the same terms.
+    """
+    if not html_text.strip():
+        return None
+    try:
+        document = lxml_html.fromstring(html_text)
+    except (ValueError, LxmlParserError) as e:
+        # Keep original bytes for XML declarations and bodies without elements.
+        logger.info(f"consent DOM parse skipped for this body: {e}")
+        return None
+    matches = []
+    for element in document.iter():
+        if element.tag in {"article", "main", "body", "html"}:
+            continue
+        if element.xpath("ancestor::article or ancestor::main or .//article or .//main"):
+            continue
+        identifiers = " ".join(
+            element.get(attribute) or ""
+            for attribute in ("id", "class", "data-cky-tag", "data-testid", "role", "aria-label")
+        )
+        if _CONSENT_VENDOR_RE.search(identifiers) or _CONSENT_CONTAINER_RE.search(identifiers):
+            matches.append(element)
+    if not matches:
+        return None
+
+    matched_nodes = set(matches)
+    roots = [
+        element for element in matches if not any(ancestor in matched_nodes for ancestor in element.iterancestors())
+    ]
+    for element in roots:
+        element.drop_tree()
+    serialized_document = lxml_html.tostring(document, encoding="unicode")
+    assert isinstance(serialized_document, str)
+    return serialized_document
 
 
 async def _resolution_redirect_outcome(resp: Any, current_url: str, content_type: str) -> FetchResult | str:
@@ -155,6 +219,41 @@ def _resolution_status_outcome(
     )
 
 
+def _dashboard_text(html: str) -> str | None:
+    """Recover visible data when article extraction drops short cells or flattens CSV rows."""
+    try:
+        document = lxml_html.document_fromstring(html)
+    except (ValueError, LxmlParserError):
+        return None
+    for node in document.xpath(
+        ".//head|.//nav|.//footer|.//script|.//style|.//form|.//a|.//*[@hidden or @role='navigation']"
+    ):
+        node.drop_tree()
+    for block in document.iter("pre"):
+        rows = block.text_content().strip().splitlines()
+        if (
+            len(rows) > 1
+            and "," in rows[0]
+            and all(row.count(",") == rows[0].count(",") for row in rows)
+            and any(re.search(r"\d", row) for row in rows[1:])
+        ):
+            return "\n".join(rows)
+    lines = [part.strip() for part in document.itertext() if part.strip()]
+    text = "\n".join(lines)
+    if not text or not looks_like_page_chrome(text):
+        return None
+    if any(is_reading(line) for line in lines):
+        return text
+    for row in document.iter("tr", "dl", "div"):
+        cells = [cell.text_content().strip() for cell in row.iterchildren("td", "th", "dt", "dd", "span")]
+        if len(cells) < 2 or not cells[0]:
+            continue
+        numeric_row = row.tag == "tr" and sum(bool(re.search(r"\d", cell)) for cell in cells) >= 2
+        if numeric_row or is_reading(f"{cells[0]}: {cells[1]}"):
+            return text
+    return None
+
+
 def _extract_page_text(
     html_text: str, body: bytes, url: str, undecodable_ratio: float, *, remaining_wall_s: float | None = None
 ) -> PageExtraction:
@@ -169,14 +268,19 @@ def _extract_page_text(
     decoded with no replacement character at all: docs/architecture.md "The HTML extractor policy, and the one classification path".
     """
     started = time.monotonic()
-    rewritten = rewrite_aria_tables(html_text) if undecodable_ratio == 0.0 else None
-    source = body if rewritten is None else rewritten
+    consent_stripped = _strip_consent_widgets(html_text)
+    extraction_html = html_text if consent_stripped is None else consent_stripped
+    rewritten = rewrite_aria_tables(extraction_html) if undecodable_ratio == 0.0 else None
+    source = (body if consent_stripped is None else extraction_html) if rewritten is None else rewritten
     default = _extract_main_text(source, url)
-    if (
-        default is None
-        or looks_like_page_chrome(default)
-        or content_share(default) >= RESOLUTION_SOURCE_CONTENT_SHARE_MIN
-    ):
+    thin = looks_like_page_chrome(default or "")
+    if not thin and content_share(default or "") >= RESOLUTION_SOURCE_CONTENT_SHARE_MIN:
+        return PageExtraction(text=default)
+    if undecodable_ratio == 0.0 and (thin or "<pre" in extraction_html.lower()):
+        dashboard = _dashboard_text(rewritten or extraction_html)
+        if dashboard:
+            return PageExtraction(text=dashboard, structured_data=True)
+    if thin:
         return PageExtraction(text=default)
     if remaining_wall_s is not None:
         wall_left_s = remaining_wall_s - (time.monotonic() - started)
@@ -243,9 +347,11 @@ class _HtmlClassification:
     artifact: run_cache.HtmlRead
 
 
-def capture_html_read(ctx: context.LadderContext, classified: _HtmlClassification) -> None:
+def capture_html_read(
+    ctx: context.LadderContext, classified: _HtmlClassification, *, aliases: tuple[str, ...] = ()
+) -> None:
     if classified.result.status == "success":
-        ctx.capture_read(classified.result, classified.artifact)
+        ctx.capture_read(classified.result, classified.artifact, aliases=aliases)
 
 
 def _routing_body(body: bytes) -> bytes:
@@ -304,8 +410,9 @@ async def _classify_html_body(
     # In a thread for the same reason the extraction is: sync CPU work over a capped body.
     chart_block = await asyncio.to_thread(render_inline_chart_data, html_text)
     # Against the DOCUMENT url, which after a client-side redirect is not the URL asked for.
-    links = extract_page_links(html_text, current_url)
-    image_leads = extract_image_leads(html_text, current_url)
+    base_url = document_base_url(current_url)
+    links = extract_page_links(html_text, base_url)
+    image_leads = extract_image_leads(html_text, base_url)
     artifact = run_cache.HtmlRead(
         url=current_url,
         http_status=http_status,
@@ -317,6 +424,7 @@ async def _classify_html_body(
         links=tuple(links),
         routing_body=_routing_body(body),
         image_leads=image_leads,
+        body=body,
     )
     digest_budget = (
         float("inf") if remaining_wall_s is None else max(0.0, remaining_wall_s - (time.monotonic() - started))
@@ -335,6 +443,44 @@ async def _classify_html_body(
         html_text=html_text,
         artifact=artifact,
     )
+
+
+def record_html_capture(
+    classified: _HtmlClassification, *, retrieval_method: str, content_type: str, raw_body: bytes
+) -> None:
+    """Persist one classified HTML read while its full response and extracted text are still held."""
+    extracted_text = classified.artifact.extraction.text
+    record_source_capture(
+        qid=None,
+        source_url=classified.artifact.url,
+        retrieval_method=retrieval_method,
+        content_type=content_type,
+        parser_version=_HTML_PARSER_VERSION,
+        raw_body=raw_body,
+        parsed_text=extracted_text,
+        refusal_reason="" if extracted_text else "html_parser_returned_no_text",
+    )
+
+
+def _record_source_read(
+    pending: _PendingSource, ctx: context.LadderContext, *, parsed_text: str | None = None, refusal_reason: str = ""
+) -> None:
+    """Persist one local source read, parsed or refused, while its full response is still held."""
+    record_source_capture(
+        qid=None,
+        source_url=pending.url,
+        retrieval_method=_retrieval_method(ctx),
+        content_type=pending.content_type,
+        parser_version=_SOURCE_PARSER_VERSION,
+        raw_body=pending.body,
+        parsed_text=parsed_text,
+        refusal_reason=refusal_reason,
+    )
+
+
+def _retrieval_method(ctx: context.LadderContext) -> str:
+    fired = [attempt.rung for attempt in ctx.rungs if not attempt.skipped_reason]
+    return fired[-1] if fired else "direct_http"
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,14 +523,15 @@ def _raw_body_outcome(
                 text="",
                 http_status=http_status,
                 content_type=content_type or None,
-                # What we hold is replacement characters rather than the page, which a caller that
-                # escalates says differently to the driver than a type it does not read at all.
+                # A decoding failure can escalate even when an unsupported type cannot.
                 status_reason="undecodable_body" if vacuous == "unsupported_type" else None,
                 escalate_rendered=floor is not None,
             ),
             artifact=None,
         )
-    artifact = run_cache.TextRead(current_url, raw, http_status, content_type or None, routing_body=_routing_body(body))
+    artifact = run_cache.TextRead(
+        current_url, raw, http_status, content_type or None, routing_body=_routing_body(body), body=body
+    )
     result = artifact.present(pol, query="", route="direct", now=datetime.now(UTC))
     if result is None:
         raise RuntimeError("fresh text artifact was rejected by the policy that classified it")
@@ -409,6 +556,7 @@ class _PendingDocument:
     http_status: int
     content_type: str
     from_status: FetchStatus
+    local_file: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,6 +566,7 @@ class _PendingSource:
     http_status: int
     content_type: str
     local_kind: LocalKind
+    local_file: str | None = None
 
 
 def _parse_and_read(
@@ -479,7 +628,7 @@ async def _finish_document(pending: _PendingDocument, ctx: context.LadderContext
     """Parse a held PDF and serve what the caller's verdict makes of it, holding no gate.
 
     Runs after :func:`_fetch_one_hop` has left both the ``session.get`` context and the per-host
-    gate, which is the whole point: holding a loop-wide ``Semaphore(1)`` for a host through a
+    gate, which is the whole point: holding a loop-wide gate for a host through a
     seconds-long parse stalls every other concurrent question's fetch of that host (see
     :class:`_PendingDocument`). It contends instead for :func:`http_fetch.pdf_parse_semaphore`,
     the 2-slot gate shared with the gap-fill v2 document ladder, on a bounded wait that degrades
@@ -521,6 +670,19 @@ async def _finish_document(pending: _PendingDocument, ctx: context.LadderContext
         attempt.wall_s = max(0.0, time.monotonic() - attempt.started_at)
     finally:
         gate.release()
+    record_source_capture(
+        qid=None,
+        source_url=pending.url,
+        retrieval_method=_retrieval_method(ctx),
+        content_type=pending.content_type,
+        raw_body=pending.body,
+        parsed_text="\n\n".join(pdf.pages),
+        parser_version=f"pypdf {pypdf.__version__}; repository extract_pdf_text",
+        truncated_by=pdf.truncated_by,
+        refusal_reason=pdf.unreadable_reason or ("pdf_has_no_text_layer" if not any(pdf.pages) else ""),
+        page_count=pdf.page_count,
+        pages_read=pdf.pages_read,
+    )
     if read.status == "unreadable_document":
         logger.warning(
             f"resolution_source {netloc}: PDF carried no readable text ({read.status_reason}, "
@@ -536,7 +698,9 @@ async def _finish_document(pending: _PendingDocument, ctx: context.LadderContext
     )
     document_cache.cache_document(pending.url, pdf)
     if result.status == "success":
-        ctx.capture_read(result, run_cache.PdfRead(pending.url, pending.http_status, pending.content_type or None))
+        ctx.capture_read(
+            result, run_cache.PdfRead(pending.url, pending.http_status, pending.content_type or None, pending.body)
+        )
     return result
 
 
@@ -567,14 +731,17 @@ async def _finish_source(pending: _PendingSource, ctx: context.LadderContext) ->
     gate = pdf_parse_semaphore()
     budget_s = ctx.rung_budget_s()
     if budget_s <= 0.0:
+        _record_source_read(pending, ctx, refusal_reason="source_parse_budget_exhausted")
         return _local_refusal(pending)
     try:
         await asyncio.wait_for(gate.acquire(), timeout=budget_s)
     except TimeoutError:
+        _record_source_read(pending, ctx, refusal_reason="source_parse_contention")
         return _local_refusal(pending)
     parse_budget_s = ctx.rung_budget_s()
     if parse_budget_s <= 0.0:
         gate.release()
+        _record_source_read(pending, ctx, refusal_reason="source_parse_budget_exhausted")
         return _local_refusal(pending)
     worker = asyncio.create_task(asyncio.to_thread(_parse_and_present_source, pending, ctx))
     release_gate_here = True
@@ -582,17 +749,21 @@ async def _finish_source(pending: _PendingSource, ctx: context.LadderContext) ->
         try:
             artifact, result = await asyncio.wait_for(asyncio.shield(worker), timeout=parse_budget_s)
         except SourceReadError as exc:
+            if pending.local_file is not None:
+                workspace.get().preview_errors[pending.local_file] = exc.reason
             logger.info("local source read refused for %s: %s", pending.url, exc.reason)
+            _record_source_read(pending, ctx, refusal_reason=exc.reason)
             return _local_refusal(pending)
         except TimeoutError:
             release_gate_here = False
             worker.add_done_callback(lambda task: _release_parser_gate(task, gate, pending.url))
+            _record_source_read(pending, ctx, refusal_reason="source_parse_timeout")
             return _local_refusal(pending)
         except asyncio.CancelledError:
-            # `to_thread` keeps running after cancellation. Keep the parser slot occupied until
-            # the worker really ends, while allowing the caller's wall timeout to return now.
+            # A cancelled thread still needs its parser slot until it exits.
             release_gate_here = False
             worker.add_done_callback(lambda task: _release_parser_gate(task, gate, pending.url))
+            _record_source_read(pending, ctx, refusal_reason="source_parse_cancelled")
             raise
     finally:
         if release_gate_here:
@@ -600,6 +771,10 @@ async def _finish_source(pending: _PendingSource, ctx: context.LadderContext) ->
 
     # The complete parse is policy neutral even when this caller's query matched nothing.
     ctx.capture_read(result, artifact)
+    parsed_text = "\n\n".join(
+        part for part in (source_text(artifact.source.sections), "\n".join(artifact.source.notices)) if part
+    )
+    _record_source_read(pending, ctx, parsed_text=parsed_text)
     return result
 
 
@@ -612,6 +787,7 @@ def _parse_and_present_source(
         http_status=pending.http_status,
         content_type=pending.content_type or None,
         source=source,
+        body=pending.body,
     )
     result = artifact.present(ctx.policy, query=ctx.query, route="direct", now=ctx.now)
     return artifact, result
@@ -677,18 +853,101 @@ async def _resolution_response_outcome(
 
     pol = ctx.policy
     unread = pol.verdict.unread_route(content_type)
-    if unread is not None:
-        return _unread_body_outcome(unread, current_url, content_type, http_status=status)
     declared_pdf = any(ct in content_type for ct in PDF_CONTENT_TYPES)
-    netloc = urlparse(current_url).netloc
-    body = await read_body_capped(
-        resp,
-        max_bytes=DOCUMENT_TEXT_PDF_MAX_BYTES if declared_pdf else RESOLUTION_SOURCE_MAX_RESPONSE_BYTES,
-        label=f"{pol.caller} pdf {netloc}" if declared_pdf else f"{pol.caller} {netloc}",
-    )
-    if body is None:
-        return _over_cap_outcome(current_url, content_type, http_status=status, declared_pdf=declared_pdf)
-    return await _classify_body_or_hop(body, current_url, content_type, ctx, http_status=status)
+    cap = DOCUMENT_TEXT_PDF_MAX_BYTES if declared_pdf else RESOLUTION_SOURCE_MAX_RESPONSE_BYTES
+    ws = workspace.get(None) if ctx.retain_source else None
+    if ws is None:
+        if unread is not None:
+            return _unread_body_outcome(unread, current_url, content_type, http_status=status)
+        body = await read_body_capped(resp, max_bytes=cap, label=f"{pol.caller} {urlparse(current_url).netloc}")
+        if body is None:
+            return _over_cap_outcome(current_url, content_type, http_status=status, declared_pdf=declared_pdf)
+        return await _classify_body_or_hop(body, current_url, content_type, ctx, http_status=status)
+
+    return await _stage_response(resp, current_url, content_type, ctx, cap=cap, unread=unread)
+
+
+async def _stage_response(
+    resp: Any, current_url: str, content_type: str, ctx: context.LadderContext, *, cap: int, unread: BodyRoute | None
+) -> FetchResult | _PendingDocument | _PendingSource | str:
+    ws = workspace.get()
+    status = resp.status
+    pol = ctx.policy
+    path = await ws.stage(resp, current_url, max_bytes=pol.download_max_bytes)
+    if path is None:
+        logger.info(f"{pol.caller} {urlparse(current_url).netloc}: file not saved. {ws.failures[current_url]}")
+        return FetchResult(
+            url=current_url,
+            status="unsupported_type",
+            http_status=status,
+            content_type=content_type,
+            text="",
+            local_read_refused=True,
+            download_error=ws.failures[current_url],
+        )
+    try:
+        kind = await asyncio.to_thread(local_source_kind, path, content_type)
+        with path.open("rb") as stream:
+            prefix = stream.read(8192)
+        image_source = pol.verdict.body_route(content_type, prefix, current_url) in ("image", "svg", "invalid_image")
+        if pol.caller == "gap_fill_v2" and kind == "archive":
+            result = FetchResult(
+                url=current_url,
+                status="success",
+                http_status=status,
+                content_type=content_type,
+                text="Archive downloaded.",
+                local_kind="archive",
+                navigation_only=True,
+            )
+        elif path.stat().st_size > cap or unread is not None:
+            result = FetchResult(
+                url=current_url,
+                status="unsupported_type",
+                http_status=status,
+                content_type=content_type,
+                text="",
+                local_read_refused=True,
+                local_kind=kind,
+            )
+        else:
+            body = path.read_bytes()
+            result = await _classify_body_or_hop(body, current_url, content_type, ctx, http_status=status)
+            if isinstance(result, _PendingSource) and kind is not None:
+                result = replace(result, local_kind=kind)
+        if isinstance(result, str):
+            return result
+        if isinstance(result, FetchResult) and (
+            result.status == "throttled" or (image_source and pol.caller != "gap_fill_v2")
+        ):
+            return result
+        size = path.stat().st_size
+        name = ws.publish_staged(current_url, path, content_type, date=resp.headers.get("Last-Modified", ""))
+        if isinstance(result, FetchResult) and result.local_read_refused:
+            ws.preview_errors[name] = f"Preview exceeds {cap} bytes" if size > cap else f"No preview for {content_type}"
+        return _attach_retained_path(result, name)
+    finally:
+        if path.exists():
+            ws.discard(path)
+
+
+def _attach_retained_path(
+    result: FetchResult | _PendingDocument | _PendingSource, name: str
+) -> FetchResult | _PendingDocument | _PendingSource:
+    if isinstance(result, FetchResult):
+        result.local_file = name
+        return result
+    return replace(result, local_file=name)
+
+
+async def read_retained(body: bytes, url: str, content_type: str, ctx: context.LadderContext) -> FetchResult:
+    """Classify already retained bytes without fetching a refresh target."""
+    outcome = await _classify_body(body, url, content_type, ctx, http_status=200)
+    if isinstance(outcome, _PendingDocument):
+        return await _finish_document(outcome, ctx)
+    if isinstance(outcome, _PendingSource):
+        return await _finish_source(outcome, ctx)
+    return outcome
 
 
 async def _classify_body(
@@ -704,7 +963,7 @@ async def _classify_body(
     the meta-refresh hop belongs to :func:`_classify_body_or_hop`, whose caller owns a redirect
     loop to follow it with.
     """
-    route = ctx.policy.verdict.body_route(content_type, body)
+    route = ctx.policy.verdict.body_route(content_type, body, current_url)
     if route == "html":
         classified = await _classify_html_body(
             body,
@@ -714,6 +973,9 @@ async def _classify_body(
             query=ctx.query,
             remaining_wall_s=ctx.rung_budget_s(),
             pol=ctx.policy,
+        )
+        record_html_capture(
+            classified, retrieval_method=_retrieval_method(ctx), content_type=content_type, raw_body=body
         )
         capture_html_read(ctx, classified)
         return classified.result
@@ -732,21 +994,13 @@ async def _classify_body(
             local_kind=_local_kind(content_type, body),
         )
     if route == "image":
-        if ctx.policy.caller != "gap_fill_v2":
-            return FetchResult(
-                url=current_url,
-                status="unsupported_type",
-                text="",
-                http_status=http_status,
-                content_type=content_type or None,
-                status_reason="image_needs_reader",
-                local_read_refused=True,
-            )
         artifact = run_cache.ImageRead(
             source=run_cache.ImageSource(url=current_url, body=body, content_type=content_type or None),
             http_status=http_status,
         )
-        result = artifact.present(ctx.policy, query=ctx.query, route="direct", now=ctx.now)
+        result = await artifact.present_image(
+            ctx.policy, query=ctx.query, route="direct", now=ctx.now, budget_seconds=ctx.rung_budget_s()
+        )
         ctx.capture_read(result, artifact)
         return result
     if route == "svg":
@@ -770,6 +1024,16 @@ async def _classify_body(
             local_read_refused=True,
         )
     if route == "unsupported":
+        ws = workspace.get(None)
+        if ws and ctx.retain_source:
+            return FetchResult(
+                url=current_url,
+                status="unsupported_type",
+                http_status=http_status,
+                content_type=content_type,
+                text="",
+                local_read_refused=True,
+            )
         return _unread_body_outcome(route, current_url, content_type, http_status=http_status)
     return _document_outcome(
         body, current_url, content_type, ctx, http_status=http_status, from_status="unsupported_type"
@@ -787,7 +1051,7 @@ async def _classify_body_or_hop(
     refresh chain is bounded by the same ``MAX_REDIRECTS`` cap with the same per-hop SSRF
     re-guard. A rung with no redirect loop of its own calls :func:`_classify_body` instead.
     """
-    if ctx.policy.verdict.body_route(content_type, body) != "html":
+    if ctx.policy.verdict.body_route(content_type, body, current_url) != "html":
         return await _classify_body(body, current_url, content_type, ctx, http_status=http_status)
     classified = await _classify_html_body(
         body,
@@ -798,6 +1062,7 @@ async def _classify_body_or_hop(
         remaining_wall_s=ctx.rung_budget_s(),
         pol=ctx.policy,
     )
+    record_html_capture(classified, retrieval_method=_retrieval_method(ctx), content_type=content_type, raw_body=body)
     capture_html_read(ctx, classified)
     if classified.result.status in ("success", "throttled"):
         return classified.result

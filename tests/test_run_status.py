@@ -3,8 +3,17 @@ from __future__ import annotations
 import json
 from dataclasses import fields
 
+import requests
+
+from metaculus_bot import api_preflight
 from metaculus_bot.degradation_counters import DegradationSnapshot
-from metaculus_bot.run_status import COUNT_UNITS, RunStatus, _source_token_evidence
+from metaculus_bot.http_status import http_status_from_exception
+from metaculus_bot.run_status import (
+    RunStatus,
+    _error_type_from_name,
+    _source_token_evidence,
+    safe_error_type_from_exception,
+)
 
 
 def test_run_status_serializes_counts_by_unit_without_error_text(tmp_path) -> None:
@@ -29,6 +38,7 @@ def test_run_status_serializes_counts_by_unit_without_error_text(tmp_path) -> No
     assert payload == {
         "schema_version": 1,
         "outcome": "degraded",
+        "expected": [],
         "causes": [
             {
                 "component": "models",
@@ -76,10 +86,6 @@ def test_run_status_serializes_counts_by_unit_without_error_text(tmp_path) -> No
         },
     }
     assert "error message" not in destination.read_text()
-
-
-def test_status_count_units_are_explicit_and_stable() -> None:
-    assert frozenset({"lookups", "source_checks", "provider_calls", "models", "publications", "alerts"}) == COUNT_UNITS
 
 
 def test_unobserved_outcome_and_counts_remain_unknown() -> None:
@@ -214,6 +220,40 @@ def test_source_token_evidence_uses_shared_health_rule_and_preserves_lost_causes
     assert _source_token_evidence("timeout") == (True, "timeout", None)
 
 
+def test_api_unreachable_status_maps_to_http_error() -> None:
+    error = api_preflight.ApiUnreachableError("temporary edge failure", http_status=502)
+
+    assert http_status_from_exception(error) == 502
+    assert safe_error_type_from_exception(error) == "http_error"
+
+
+def test_api_unreachable_timeout_maps_to_timeout() -> None:
+    error = api_preflight.ApiUnreachableError("request timed out", http_status=None)
+    error.__cause__ = requests.ReadTimeout("response stalled")
+
+    assert http_status_from_exception(error) is None
+    assert safe_error_type_from_exception(error) == "timeout"
+
+
+def test_api_unreachable_connection_failure_maps_to_connection_error() -> None:
+    error = api_preflight.ApiUnreachableError("host unavailable", http_status=None)
+    error.__cause__ = requests.ConnectionError("connection reset")
+
+    assert http_status_from_exception(error) is None
+    assert safe_error_type_from_exception(error) == "connection_error"
+
+
+def test_api_unreachable_name_uses_existing_connection_error_category() -> None:
+    assert _error_type_from_name("ApiUnreachableError") == "connection_error"
+
+
+def test_plain_api_identity_error_remains_authentication_error() -> None:
+    error = api_preflight.ApiIdentityError("identity mismatch")
+
+    assert safe_error_type_from_exception(error) == "authentication_error"
+    assert _error_type_from_name("ApiIdentityError") == "authentication_error"
+
+
 def test_free_text_inside_source_token_never_reaches_the_status_payload() -> None:
     status = RunStatus()
     status.record_provider_result(
@@ -239,12 +279,12 @@ def test_free_text_inside_source_token_never_reaches_the_status_payload() -> Non
 
 def test_legacy_degradation_cause_has_unknown_denominator_even_with_other_unit() -> None:
     status = RunStatus()
-    status.record_research_attempt("gap_fill_v1")
-    status.record_legacy_cause("gap_fill_v1", error_type="provider_failure", affected=2)
+    status.record_research_attempt("gap_fill_v2")
+    status.record_legacy_cause("gap_fill_v2", error_type="provider_failure", affected=2)
 
     assert status.payload()["causes"] == [
         {
-            "component": "gap_fill_v1",
+            "component": "gap_fill_v2",
             "unit": "alerts",
             "affected": 2,
             "attempted": None,
@@ -257,7 +297,6 @@ def test_legacy_degradation_cause_has_unknown_denominator_even_with_other_unit()
 def test_snapshot_fills_legacy_cause_gaps_without_repeating_source_failures() -> None:
     values = {field.name: 0 for field in fields(DegradationSnapshot)}
     values.update(
-        gap_fill_v1_errors=2,
         prediction_market_source_losses=1,
         provider_degradation=1,
         stacker_fallback_used=1,
@@ -278,14 +317,6 @@ def test_snapshot_fills_legacy_cause_gaps_without_repeating_source_failures() ->
             "http_status": None,
         },
         {
-            "component": "gap_fill_v1",
-            "unit": "alerts",
-            "affected": 2,
-            "attempted": None,
-            "error_type": "provider_failure",
-            "http_status": None,
-        },
-        {
             "component": "polymarket",
             "unit": "lookups",
             "affected": 1,
@@ -302,3 +333,10 @@ def test_snapshot_fills_legacy_cause_gaps_without_repeating_source_failures() ->
             "http_status": None,
         },
     ]
+
+
+def test_continuation_fallback_drop_keeps_its_cause() -> None:
+    status = RunStatus()
+    status.record_model_attempt(1)
+    status.record_model_drop("continuation_fallback")
+    assert status.payload()["models"]["drop_causes"] == {"continuation_fallback": 1}

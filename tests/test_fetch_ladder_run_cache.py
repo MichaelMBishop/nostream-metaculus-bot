@@ -73,7 +73,7 @@ async def test_cache_hit_reapplies_the_current_verdict_and_presentation(
         def unread_route(self, _content_type: str) -> None:
             return None
 
-        def body_route(self, _content_type: str, _body: bytes) -> str:
+        def body_route(self, _content_type: str, _body: bytes, _source_url: str | None = None) -> str:
             return "html"
 
         def html(self, extraction: PageExtraction, *, chart_block: str, unreadable_embeds: list[str]) -> HtmlVerdict:
@@ -88,7 +88,7 @@ async def test_cache_hit_reapplies_the_current_verdict_and_presentation(
     session = FakeSession({_URL: FakeResponse(200, body=b"<html><p>original</p></html>")})
     await fetch_url(_URL, policy=RESOLUTION_SOURCE_POLICY, ctx=LadderContext(session=session, host_sems={}))
 
-    changed_policy = replace(GAP_FILL_FETCH_POLICY, verdict=ChangedVerdict(), thin_content_escalation_chars=None)  # type: ignore[arg-type]
+    changed_policy = replace(GAP_FILL_FETCH_POLICY, verdict=ChangedVerdict(), thin_content_escalation_chars=None)
     replayed = await fetch_url(_URL, policy=changed_policy, ctx=LadderContext(session=session, host_sems={}))
 
     assert len(session.requested) == 1
@@ -170,7 +170,7 @@ async def test_cached_pdf_reuses_parse_and_applies_new_query_off_event_loop(
             del content_type
             return None
 
-        def body_route(self, content_type: str, body: bytes) -> BodyRoute:
+        def body_route(self, content_type: str, body: bytes, _source_url: str | None = None) -> BodyRoute:
             del content_type, body
             return "document"
 
@@ -193,7 +193,7 @@ async def test_cached_pdf_reuses_parse_and_applies_new_query_off_event_loop(
     recording = RecordingVerdict()
     second = await fetch_url(
         _URL,
-        policy=replace(RESOLUTION_SOURCE_POLICY, verdict=recording),  # type: ignore[arg-type]
+        policy=replace(RESOLUTION_SOURCE_POLICY, verdict=recording),
         ctx=LadderContext(query="beta", session=session, host_sems={}),
     )
 

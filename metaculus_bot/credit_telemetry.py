@@ -35,6 +35,7 @@ import logging
 import math
 import os
 import threading
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -53,6 +54,17 @@ from metaculus_bot.constants import (
 )
 
 logger = logging.getLogger(__name__)
+
+_CREDIT_PROBE_FAILURES = (
+    httpx.HTTPError,
+    httpx.InvalidURL,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    KeyError,
+)
 
 
 @dataclass(frozen=True)
@@ -119,20 +131,14 @@ def _run_delta_usd(start: KeyBalanceSnapshot | None, end: KeyBalanceSnapshot) ->
 
 
 def _fetch_snapshot(alias: str, phase: str) -> KeyBalanceSnapshot | None:
-    """Fetch one key's balance; on ANY failure, warn and return None.
+    """Fetch one key's balance; recognized transport and payload failures return None.
 
     The donated key is skipped outright (one INFO line, no HTTP) while
     ``DONATED_OPENROUTER_KEY_ENABLED`` is off: a Mantic run never routes through that key, so
     its balance is not the run's business and the refill floor downstream must not fire on it.
 
-    A missing env var or endpoint hiccup must never fail the run (this is telemetry), so we
-    log and continue. The catch is deliberately total rather than a curated tuple: cli.main
-    calls ``log_end_and_check_floor`` from a ``finally``, so an escape there replaces
-    whatever the run was already raising and takes the whole end-of-run diagnostic surface
-    with it (report summary, alertable arithmetic, deprecation tripwire — all downstream).
-    A narrow tuple already missed three real shapes: ``FileNotFoundError`` from a stale
-    ``SSL_CERT_FILE``, ``httpx.InvalidURL`` (not an ``httpx.HTTPError`` subclass), and the
-    ``RuntimeError`` this repo's own autouse network guard raises.
+    This best-effort check runs from ``cli.main``'s ``finally``; recognized endpoint failures
+    must not replace the forecast's original exception or suppress end-of-run diagnostics.
     """
     if alias == DONATED_KEY_ALIAS and not donated_openrouter_key_enabled():
         logger.info("CREDIT_BALANCE: key=%s phase=%s skipped (donated routing disabled)", alias, phase)
@@ -150,7 +156,7 @@ def _fetch_snapshot(alias: str, phase: str) -> KeyBalanceSnapshot | None:
             remaining_usd=_as_float(data.get("limit_remaining")),
             usage_usd=_as_float(data.get("usage")),
         )
-    except Exception as exc:  # noqa: BLE001  # HARNESS-SCAN-EXEMPT-broad-except: telemetry must never fail a run
+    except _CREDIT_PROBE_FAILURES as exc:
         logger.warning(
             "CREDIT_BALANCE: key=%s phase=%s fetch failed (%s); continuing without balance telemetry",
             alias,
@@ -277,10 +283,9 @@ def reset_donated_key_state_cache() -> None:
 def _probe_donated_key_state() -> DonatedKeyState:
     """One ``/auth/key`` read on the donated key, classified.
 
-    Returns UNKNOWN on any failure and logs the exception. UNKNOWN is the fail-safe
-    direction: it keeps the run alertable, so a probe that cannot answer never greens a red
-    run. ``fallback_openrouter`` guards its own call site too (an escape there would abort
-    the fallback it is annotating), but the contract has to hold here for the next caller.
+    Returns UNKNOWN on recognized transport, JSON, and malformed-payload failures and logs the
+    exception. UNKNOWN keeps the run alertable, and ``fallback_openrouter`` isolates this
+    optional diagnostic from the key fallback.
     """
     env_var, _ = KEY_SPECS["donated"]
     api_key = os.getenv(env_var)
@@ -297,7 +302,7 @@ def _probe_donated_key_state() -> DonatedKeyState:
         if exc.response.status_code in (401, 404):
             return DonatedKeyState.REVOKED
         return DonatedKeyState.UNKNOWN
-    except Exception:  # HARNESS-SCAN-EXEMPT-broad-except: a curated tuple already missed three real shapes
+    except _CREDIT_PROBE_FAILURES:
         logger.exception("DONATED_KEY_STATE: /auth/key probe failed; classifying as unknown (stays alertable)")
         return DonatedKeyState.UNKNOWN
 
@@ -466,6 +471,14 @@ class RoleSpendRow:
 _role_spend: dict[tuple[str, str], _RoleSpendAccumulator] = {}
 
 
+spend_owner: ContextVar[str | None] = ContextVar("spend_owner", default=None)
+_owner_costs: dict[str, float] = {}
+
+
+def owner_spend_usd(owner: str) -> float:
+    return _owner_costs.get(owner, 0.0)
+
+
 def record_llm_call_spend(
     role: str,
     key_alias: str,
@@ -488,13 +501,17 @@ def record_llm_call_spend(
     accumulator.byok_calls += is_byok
     accumulator.tokens = accumulator.tokens + tokens
     accumulator.max_prompt_tokens = max(accumulator.max_prompt_tokens, tokens.prompt)
+    owner = spend_owner.get()
     if cost_usd is None and byok_upstream_usd is None:
         return
     accumulator.costed_calls += 1
     accumulator.usd += (cost_usd or 0.0) + (byok_upstream_usd or 0.0)
     accumulator.byok_usd += byok_upstream_usd or 0.0
     # Off BYOK, OpenRouter echoes the upstream cost beside cost; only the BYOK route charges both payers.
-    accumulator.charged_usd += (cost_usd or 0.0) + ((byok_upstream_usd or 0.0) if is_byok else 0.0)
+    charged = (cost_usd or 0.0) + ((byok_upstream_usd or 0.0) if is_byok else 0.0)
+    accumulator.charged_usd += charged
+    if owner is not None:
+        _owner_costs[owner] = owner_spend_usd(owner) + charged
 
 
 def role_spend_rows() -> list[RoleSpendRow]:
@@ -520,6 +537,7 @@ def role_spend_rows() -> list[RoleSpendRow]:
 def reset_role_spend() -> None:
     """Empty the ledger. Used by tests; not for production code."""
     _role_spend.clear()
+    _owner_costs.clear()
 
 
 def _fmt_usd(value: float | None) -> str:

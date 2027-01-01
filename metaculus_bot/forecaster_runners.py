@@ -15,8 +15,12 @@ probability per labelled bin, and its distribution is built straight from that d
 
 from __future__ import annotations
 
+import base64
 import logging
+import math
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, cast
 
 from forecasting_tools import (
     BinaryQuestion,
@@ -41,6 +45,7 @@ from metaculus_bot.constants import (
     PMF_BELOW_RANGE_KEY,
 )
 from metaculus_bot.exceptions import UnitMismatchError
+from metaculus_bot.fallback_openrouter import MultimodalPrompt
 from metaculus_bot.llm_retry import invoke_with_broad_retry
 from metaculus_bot.member_forecast import (
     ELICITATION_PMF,
@@ -54,6 +59,7 @@ from metaculus_bot.numeric.config import EXPECTED_PERCENTILE_COUNT, STANDARD_PER
 from metaculus_bot.numeric.date_axis import EpochDateQuestion, as_epoch_question, format_epoch, numeric_qtype
 from metaculus_bot.numeric.diagnostics import log_final_prediction, log_open_bound_piling_diagnostics
 from metaculus_bot.numeric.discrete_snap import OutcomeTypeResult
+from metaculus_bot.numeric.pchip_cdf import StatedTailDiagnostics
 from metaculus_bot.numeric.pipeline import build_numeric_distribution, sanitize_percentiles
 from metaculus_bot.numeric.pmf_cdf import build_pmf_distribution, published_pmf
 from metaculus_bot.numeric.pmf_grid import PmfGrid, pmf_grid
@@ -61,9 +67,17 @@ from metaculus_bot.numeric.roundtrip import format_percentile_roundtrip_marker
 from metaculus_bot.numeric.utils import bound_messages, clamp_and_renormalize_mc, pmf_bound_messages
 from metaculus_bot.numeric.validation import detect_unit_mismatch
 from metaculus_bot.prompts import binary_prompt, date_prompt, multiple_choice_prompt, numeric_prompt, pmf_prompt
+from metaculus_bot.research.image_assets import ImageView
 from metaculus_bot.structured_output_schema import NumericStructured, parse_structured_block
 from metaculus_bot.structured_parse import parse_structured
-from metaculus_bot.value_extraction import extract_binary, extract_date, extract_mc, extract_numeric, extract_pmf
+from metaculus_bot.value_extraction import (
+    TailProbabilities,
+    extract_binary,
+    extract_date,
+    extract_mc,
+    extract_numeric,
+    extract_pmf,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +98,9 @@ END LLM OUTPUT | {model_name}
     )
 
 
-def _forecaster_input(prompt: str, chart_b64: str | None) -> str | VisionMessageData:
+def _forecaster_input(
+    prompt: str, chart_b64: str | None, peer_images: tuple[ImageView, ...] = ()
+) -> str | VisionMessageData | MultimodalPrompt:
     """Return the invoke input for a forecaster: the bare prompt, or a
     ``VisionMessageData`` carrying the prompt + the time-series-anchor chart PNG.
 
@@ -95,6 +111,12 @@ def _forecaster_input(prompt: str, chart_b64: str | None) -> str | VisionMessage
     model's reasoning TEXT, so it is untouched by this. Only the base forecaster
     generation sees the image — never the stacker, summarizer, or gap-fill.
     """
+    if peer_images:
+        captions = "\n".join(f"Image {image.image_id}: {image.source_url}" for image in peer_images)
+        images = tuple((base64.b64encode(image.png_bytes).decode("ascii"), "auto") for image in peer_images)
+        if chart_b64 is not None:
+            images += ((chart_b64, "low"),)
+        return MultimodalPrompt(f"{prompt}\n\n{captions}", images)
     if chart_b64 is None:
         return prompt
     return VisionMessageData(prompt=prompt, b64_image=chart_b64, image_resolution="low")
@@ -242,9 +264,10 @@ async def run_binary_forecast(
     parser_llm: GeneralLlm,
     *,
     chart_b64: str | None = None,
+    peer_images: tuple[ImageView, ...] = (),
 ) -> ReasonedPrediction[float]:
     prompt = binary_prompt(question, research)
-    forecaster_input = _forecaster_input(prompt, chart_b64)
+    forecaster_input = cast(Any, _forecaster_input(prompt, chart_b64, peer_images))
     # The forecasters' SOLE retry layer (allowed_tries=1 in llm_configs.py); the 30s gate is in llm_retry.py.
     reasoning = await invoke_with_broad_retry(
         lambda: forecaster_llm.invoke(forecaster_input),
@@ -253,19 +276,42 @@ async def run_binary_forecast(
     )
     _log_llm_output(forecaster_llm.model, question.id_of_question, reasoning)
 
+    result = await binary_prediction_from_reply(question, reasoning, parser_llm, model_name=forecaster_llm.model)
+    logger.info(f"Forecasted URL {question.page_url} with prediction: {result.prediction}")
+    return ReasonedPrediction(prediction_value=result.prediction, reasoning=reasoning)
+
+
+@dataclass(frozen=True)
+class ReplyPrediction[T]:
+    prediction: T
+    rung: str
+    block_present: bool
+
+
+@dataclass(frozen=True)
+class NumericReplyPrediction:
+    prediction: NumericDistribution
+    rung: str
+    block_present: bool
+    stated_percentiles: list[Percentile]
+
+
+async def binary_prediction_from_reply(
+    question: BinaryQuestion, reasoning: str, parser_llm: GeneralLlm, *, model_name: str
+) -> ReplyPrediction[float]:
     outcome = await extract_binary(
         reasoning,
         parser_llm,
         prompt_notes=BINARY_PARSE_NOTES,
         question_id=question.id_of_question,
-        model_name=forecaster_llm.model,
+        model_name=model_name,
     )
 
     decimal_pred = max(BINARY_PROB_MIN, min(BINARY_PROB_MAX, outcome.value))
     logger.info(
         format_member_forecast_marker(
             question_id=question.id_of_question,
-            model=forecaster_llm.model,
+            model=model_name,
             role=MEMBER_FORECAST_ROLE_MEMBER,
             qtype="binary",
             raw=outcome.value,
@@ -273,8 +319,7 @@ async def run_binary_forecast(
         )
     )
 
-    logger.info(f"Forecasted URL {question.page_url} with prediction: {decimal_pred}")
-    return ReasonedPrediction(prediction_value=decimal_pred, reasoning=reasoning)
+    return ReplyPrediction(decimal_pred, outcome.rung, outcome.block_present)
 
 
 async def run_mc_forecast(
@@ -284,22 +329,31 @@ async def run_mc_forecast(
     parser_llm: GeneralLlm,
     *,
     chart_b64: str | None = None,
+    peer_images: tuple[ImageView, ...] = (),
 ) -> ReasonedPrediction[PredictedOptionList]:
     prompt = multiple_choice_prompt(question, research)
-    forecaster_input = _forecaster_input(prompt, chart_b64)
+    forecaster_input = cast(Any, _forecaster_input(prompt, chart_b64, peer_images))
     # Broad, 30s-gated retry — see run_binary_forecast for the rationale.
     reasoning = await invoke_with_broad_retry(
         lambda: forecaster_llm.invoke(forecaster_input), wall_timeout=FORECASTER_SOFT_DEADLINE, label="forecaster_mc"
     )
     _log_llm_output(forecaster_llm.model, question.id_of_question, reasoning)
 
+    result = await mc_prediction_from_reply(question, reasoning, parser_llm, model_name=forecaster_llm.model)
+    logger.info(f"Forecasted URL {question.page_url} with prediction: {result.prediction}")
+    return ReasonedPrediction(prediction_value=result.prediction, reasoning=reasoning)
+
+
+async def mc_prediction_from_reply(
+    question: MultipleChoiceQuestion, reasoning: str, parser_llm: GeneralLlm, *, model_name: str
+) -> ReplyPrediction[PredictedOptionList]:
     outcome = await extract_mc(
         reasoning,
         list(question.options),
         parser_llm,
         prompt_notes=build_mc_parse_notes(question.options),
         question_id=question.id_of_question,
-        model_name=forecaster_llm.model,
+        model_name=model_name,
     )
     predicted_option_list = outcome.value.option_list
     try:
@@ -309,7 +363,7 @@ async def run_mc_forecast(
     logger.info(
         format_member_forecast_marker(
             question_id=question.id_of_question,
-            model=forecaster_llm.model,
+            model=model_name,
             role=MEMBER_FORECAST_ROLE_MEMBER,
             qtype="multiple_choice",
             raw=outcome.value.declared_probs,  # the list is clamped on construction; see McForecast
@@ -317,8 +371,7 @@ async def run_mc_forecast(
         )
     )
 
-    logger.info(f"Forecasted URL {question.page_url} with prediction: {predicted_option_list}")
-    return ReasonedPrediction(prediction_value=predicted_option_list, reasoning=reasoning)
+    return ReplyPrediction(predicted_option_list, outcome.rung, outcome.block_present)
 
 
 async def run_numeric_forecast(
@@ -328,6 +381,7 @@ async def run_numeric_forecast(
     parser_llm: GeneralLlm,
     *,
     chart_b64: str | None = None,
+    peer_images: tuple[ImageView, ...] = (),
 ) -> tuple[ReasonedPrediction[NumericDistribution], bool | None]:
     """Run a numeric forecast and return (prediction, discrete_vote).
 
@@ -338,13 +392,19 @@ async def run_numeric_forecast(
     """
     if elicit_per_bin(question):
         per_bin = await _run_pmf_forecast(
-            question, research, forecaster_llm, parser_llm, chart_b64=chart_b64, label="forecaster_numeric"
+            question,
+            research,
+            forecaster_llm,
+            parser_llm,
+            chart_b64=chart_b64,
+            peer_images=peer_images,
+            label="forecaster_numeric",
         )
         return per_bin, None
 
-    upper_bound_message, lower_bound_message = bound_messages(question)
+    upper_bound_message, lower_bound_message = bound_messages(question, stated_tail_fields=True)
     prompt = numeric_prompt(question, research, lower_bound_message, upper_bound_message)
-    forecaster_input = _forecaster_input(prompt, chart_b64)
+    forecaster_input = cast(Any, _forecaster_input(prompt, chart_b64, peer_images))
     # Broad, 30s-gated retry — see run_binary_forecast for the rationale.
     reasoning = await invoke_with_broad_retry(
         lambda: forecaster_llm.invoke(forecaster_input),
@@ -354,20 +414,31 @@ async def run_numeric_forecast(
 
     _log_llm_output(forecaster_llm.model, question.id_of_question, reasoning)
 
-    qid = question.id_of_question
-    discrete_vote = await _resolve_discrete_vote(reasoning, parser_llm, forecaster_llm, qid)
+    discrete_vote = await resolve_discrete_vote(
+        reasoning, parser_llm, model_name=forecaster_llm.model, qid=question.id_of_question
+    )
+    result = await numeric_prediction_from_reply(question, reasoning, parser_llm, model_name=forecaster_llm.model)
+    return ReasonedPrediction(prediction_value=result.prediction, reasoning=reasoning), discrete_vote
 
+
+async def numeric_prediction_from_reply(
+    question: NumericQuestion, reasoning: str, parser_llm: GeneralLlm, *, model_name: str
+) -> NumericReplyPrediction:
     parse_notes = build_parse_notes(question)
 
     outcome = await extract_numeric(
         reasoning,
         parser_llm,
         prompt_notes=parse_notes,
-        question_id=qid,
-        model_name=forecaster_llm.model,
+        question_id=question.id_of_question,
+        model_name=model_name,
+        open_lower_bound=question.open_lower_bound,
+        open_upper_bound=question.open_upper_bound,
     )
-    prediction = build_guarded_numeric_distribution(outcome.value, question, model_name=forecaster_llm.model)
-    return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning), discrete_vote
+    prediction = build_guarded_numeric_distribution(
+        outcome.value, question, model_name=model_name, tail_probabilities=outcome.tail_probabilities
+    )
+    return NumericReplyPrediction(prediction, outcome.rung, outcome.block_present, outcome.value)
 
 
 async def run_date_forecast(
@@ -377,6 +448,7 @@ async def run_date_forecast(
     parser_llm: GeneralLlm,
     *,
     chart_b64: str | None = None,
+    peer_images: tuple[ImageView, ...] = (),
 ) -> ReasonedPrediction[NumericDistribution]:
     """Run a date forecast: the numeric runner on the question's epoch-seconds view.
 
@@ -390,12 +462,18 @@ async def run_date_forecast(
     epoch_question = as_epoch_question(question)
     if elicit_per_bin(epoch_question):
         return await _run_pmf_forecast(
-            epoch_question, research, forecaster_llm, parser_llm, chart_b64=chart_b64, label="forecaster_date"
+            epoch_question,
+            research,
+            forecaster_llm,
+            parser_llm,
+            chart_b64=chart_b64,
+            peer_images=peer_images,
+            label="forecaster_date",
         )
 
-    upper_bound_message, lower_bound_message = bound_messages(epoch_question)
+    upper_bound_message, lower_bound_message = bound_messages(epoch_question, stated_tail_fields=True)
     prompt = date_prompt(epoch_question, research, lower_bound_message, upper_bound_message)
-    forecaster_input = _forecaster_input(prompt, chart_b64)
+    forecaster_input = cast(Any, _forecaster_input(prompt, chart_b64, peer_images))
     # Broad, 30s-gated retry — see run_binary_forecast for the rationale.
     reasoning = await invoke_with_broad_retry(
         lambda: forecaster_llm.invoke(forecaster_input),
@@ -410,8 +488,12 @@ async def run_date_forecast(
         prompt_notes=build_date_parse_notes(epoch_question),
         question_id=question.id_of_question,
         model_name=forecaster_llm.model,
+        open_lower_bound=epoch_question.open_lower_bound,
+        open_upper_bound=epoch_question.open_upper_bound,
     )
-    prediction = build_guarded_numeric_distribution(outcome.value, epoch_question, model_name=forecaster_llm.model)
+    prediction = build_guarded_numeric_distribution(
+        outcome.value, epoch_question, model_name=forecaster_llm.model, tail_probabilities=outcome.tail_probabilities
+    )
     return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
 
 
@@ -422,6 +504,7 @@ async def _run_pmf_forecast(
     parser_llm: GeneralLlm,
     *,
     chart_b64: str | None,
+    peer_images: tuple[ImageView, ...],
     label: str,
 ) -> ReasonedPrediction[NumericDistribution]:
     """Elicit ``view`` per bin and build the distribution straight from the declared PMF.
@@ -442,7 +525,7 @@ async def _run_pmf_forecast(
     grid = pmf_grid(view)
     upper_bound_message, lower_bound_message = pmf_bound_messages(view)
     prompt = pmf_prompt(view, research, lower_bound_message, upper_bound_message)
-    forecaster_input = _forecaster_input(prompt, chart_b64)
+    forecaster_input = cast(Any, _forecaster_input(prompt, chart_b64, peer_images))
     # Broad, 30s-gated retry — see run_binary_forecast for the rationale.
     reasoning = await invoke_with_broad_retry(
         lambda: forecaster_llm.invoke(forecaster_input), wall_timeout=FORECASTER_SOFT_DEADLINE, label=label
@@ -474,8 +557,8 @@ async def _run_pmf_forecast(
     return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
 
 
-async def _resolve_discrete_vote(
-    reasoning: str, parser_llm: GeneralLlm, forecaster_llm: GeneralLlm, qid: int | None
+async def resolve_discrete_vote(
+    reasoning: str, parser_llm: GeneralLlm, *, model_name: str, qid: int | None
 ) -> bool | None:
     """This forecaster's DISCRETE-vs-CONTINUOUS vote, or None when it could not be read.
 
@@ -501,7 +584,7 @@ async def _resolve_discrete_vote(
             )
             discrete_vote = outcome_result.is_discrete_integer
         except (ValidationError, ValueError) as e:
-            logger.warning("Failed to parse OUTCOME_TYPE for Q %s | model=%s: %s", qid, forecaster_llm.model, e)
+            logger.warning("Failed to parse OUTCOME_TYPE for Q %s | model=%s: %s", qid, model_name, e)
 
     if qid is not None:
         if discrete_vote is True:
@@ -513,7 +596,7 @@ async def _resolve_discrete_vote(
         logger.info(
             "Discrete vote for Q %s | model=%s | vote=%s",
             qid,
-            forecaster_llm.model,
+            model_name,
             vote_label,
         )
 
@@ -521,7 +604,11 @@ async def _resolve_discrete_vote(
 
 
 def build_guarded_numeric_distribution(
-    declared_percentiles: list[Percentile], question: NumericQuestion, *, model_name: str
+    declared_percentiles: list[Percentile],
+    question: NumericQuestion,
+    *,
+    model_name: str,
+    tail_probabilities: TailProbabilities | None = None,
 ) -> NumericDistribution:
     """Sanitize -> build the PCHIP CDF -> withhold on a unit mismatch.
 
@@ -535,7 +622,63 @@ def build_guarded_numeric_distribution(
     order-of-magnitude error can never reach publish.
     """
     sanitized_percentiles, zero_point = sanitize_percentiles(declared_percentiles, question, model_name=model_name)
-    prediction = build_numeric_distribution(sanitized_percentiles, question, zero_point, model_name=model_name)
+    diagnostics = StatedTailDiagnostics()
+    below = tail_probabilities.below if tail_probabilities is not None else None
+    above = tail_probabilities.above if tail_probabilities is not None else None
+    prediction = build_numeric_distribution(
+        sanitized_percentiles,
+        question,
+        zero_point,
+        model_name=model_name,
+        p_below_lower_bound=(
+            below.value if below is not None and below.status == "valid" and question.open_lower_bound else None
+        ),
+        p_above_upper_bound=(
+            above.value if above is not None and above.status == "valid" and question.open_upper_bound else None
+        ),
+        tail_diagnostics=diagnostics,
+    )
+    masses = out_of_range_mass(prediction)
+    for is_open, bound, tail, clamped, dropped, mass in (
+        (
+            question.open_lower_bound,
+            "lower",
+            below,
+            diagnostics.lower_clamped,
+            diagnostics.lower_dropped_percentiles,
+            masses[0],
+        ),
+        (
+            question.open_upper_bound,
+            "upper",
+            above,
+            diagnostics.upper_clamped,
+            diagnostics.upper_dropped_percentiles,
+            masses[1],
+        ),
+    ):
+        if not is_open:
+            continue
+        status = "missing" if tail is None else tail.status
+        if status == "valid":
+            status = (
+                "build_failed_ignored" if diagnostics.stated_tails_discarded else ("clamped" if clamped else "used")
+            )
+        stated = (
+            "none"
+            if tail is None or tail.status == "missing"
+            else ("invalid-token" if tail.value is None else str(tail.value))
+        )
+        logger.info(
+            "NUMERIC_STATED_TAIL: question=%s model=%s bound=%s stated=%s status=%s dropped_percentiles=%d resulting_mass=%.6f",
+            question.id_of_question,
+            model_name,
+            bound,
+            stated,
+            status,
+            len(dropped),
+            mass,
+        )
     logger.info(format_percentile_roundtrip_marker(prediction, declared_percentiles, question, model=model_name))
     logger.info(
         format_member_forecast_marker(
@@ -546,6 +689,11 @@ def build_guarded_numeric_distribution(
             raw=percentile_pairs(declared_percentiles),
             published=percentile_pairs(sanitized_percentiles),
             out_of_range=out_of_range_mass(prediction),
+            stated_tails={
+                key: tail.value if tail.value is not None and math.isfinite(tail.value) else None
+                for key, tail in (("prob_below_lower_bound", below), ("prob_above_upper_bound", above))
+                if tail is not None and tail.status != "missing"
+            },
         )
     )
 

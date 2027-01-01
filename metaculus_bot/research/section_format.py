@@ -16,7 +16,7 @@ import re
 from metaculus_bot.prompts import MARKET_SNAPSHOT_SECTION_HEADER, TS_ANCHOR_SECTION_HEADER
 from metaculus_bot.research.provider_diagnostics import ProviderResult
 
-_LEADING_HEADING_RE = re.compile(r"^(#{1,2})(?=\s|$)", re.MULTILINE)
+_HEADING_RE = re.compile(r"^#{1,6}(?=\s|$)", re.MULTILINE)
 
 # A RETIRED provider's row must STAY here: the map is read backwards by the log and
 # comment backfills, which decode bundles written under earlier configs, so deleting a
@@ -57,7 +57,7 @@ def detect_gap_fill(research_text: str) -> bool:
 
 
 def _demote_inner_headings(text: str) -> str:
-    """Shift any in-body h1/h2 heading down by two levels (h1→h3, h2→h4).
+    """Shift a body that holds an h1 or h2 down by two levels, so its headings keep their order.
 
     Provider headers are h2 (``provider_header``). If an LLM-written body emits
     its own h1/h2 (e.g. ``# Historical Context``), it sits at/above the provider
@@ -65,7 +65,9 @@ def _demote_inner_headings(text: str) -> str:
     renormalization, which degrades to the ugly ``[Hashtag]`` fallback. Demoting
     keeps every provider header the minimum-level section.
     """
-    return _LEADING_HEADING_RE.sub(lambda m: "##" + m.group(1), text)
+    if all(len(marks) > 2 for marks in _HEADING_RE.findall(text)):
+        return text
+    return _HEADING_RE.sub(lambda m: ("##" + m[0])[:6], text)
 
 
 def provider_header(name: str) -> str:
@@ -88,12 +90,7 @@ def assemble_provider_sections(results: list[tuple[str, ProviderResult]]) -> tup
     for raw, provider_result in results:
         provider_results.append(provider_result)
         if raw and raw.strip():
-            # Label the section with whoever actually produced the text. On a
-            # fallback that is NOT provider_result.name (which keeps the primary's
-            # identity for the diagnostics line) — rendering Perplexity prose under
-            # "## News Articles (AskNews)" mislabelled the source in the published
-            # comment and in the archive.
-            header = provider_header(provider_result.fallback_provider or provider_result.name)
+            header = provider_header(provider_result.name)
             combined_parts.append(f"{header}\n{_demote_inner_headings(raw)}")
 
     combined = "\n\n---\n\n".join(combined_parts) if combined_parts else ""

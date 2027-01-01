@@ -54,11 +54,9 @@ class ProviderResult:
     # outcome nor a failure (see :func:`_counts_suffix`).
     # ``asdict(r)`` serializes this straight into the research archive.
     details: dict = field(default_factory=dict)
-    # On ``status == "fallback"``, the vendor that actually answered ("openrouter" /
-    # "perplexity" / "exa"). ``name`` deliberately keeps the PRIMARY's identity so the
-    # diagnostics line and ``providers_succeeded`` still read ``asknews: fallback``; this
-    # field is what lets the research SECTION HEADER name the real source, instead of
-    # labelling Perplexity prose as AskNews articles in the published comment and archive.
+    # Historical: on ``status == "fallback"``, the vendor that answered when AskNews failed
+    # ("openrouter" / "perplexity" / "exa"). That fallback was removed on 2026-10-27, so new
+    # records always carry None; the field stays so the archive schema keeps its shape.
     fallback_provider: str | None = None
 
 
@@ -171,7 +169,7 @@ def _counts_suffix(details: dict) -> str:
 
     Second detail convention beside ``sources``: ``details["counts"]`` is an ordered
     ``{name: number}`` map of provider-INTERNAL quantities that are neither a source
-    outcome nor a failure — ``gemini_search``'s ``unsupported_attributions`` is the first.
+    outcome nor a failure, such as ``gemini_search``'s ``unchecked_links``.
     A zero renders nothing, so a healthy provider's line stays byte-identical to what it
     was before the map existed, while the archive keeps the zero (``asdict`` serializes
     the whole ``details``) — which is what makes "the check ran and found none"
@@ -185,7 +183,12 @@ def _counts_suffix(details: dict) -> str:
 
 
 def _format_one(result: ProviderResult) -> str:
-    line = f"- {result.name}: {result.status} | {result.chars} chars | {result.latency_ms} ms"
+    status = (
+        "disabled (out of credits)"
+        if result.name == "asknews" and result.details.get("sources", {}).get("asknews") == "out_of_credits"
+        else result.status
+    )
+    line = f"- {result.name}: {status} | {result.chars} chars | {result.latency_ms} ms"
     if result.status == "errored" and result.error_type is not None:
         line += f" | {result.error_type}"
     line += _counts_suffix(result.details)

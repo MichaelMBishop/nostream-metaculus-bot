@@ -13,6 +13,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import cast
 
+import openai
 from forecasting_tools import (
     BinaryQuestion,
     GeneralLlm,
@@ -34,7 +35,7 @@ from metaculus_bot.aggregation_strategies import (
     combine_numeric_predictions,
 )
 from metaculus_bot.constants import STACKER_FALLBACK_SOFT_DEADLINE, STACKER_SOFT_DEADLINE
-from metaculus_bot.exceptions import UnitMismatchError
+from metaculus_bot.exceptions import UnitMismatchError, ValueExtractionError
 from metaculus_bot.fork_aggregation import blend_aggregation_enabled
 from metaculus_bot.llm_configs import STACKER_FALLBACK_LLM
 from metaculus_bot.member_forecast import (
@@ -76,6 +77,7 @@ class AggregationPipeline:
     strategy: AggregationStrategy
     stacker_llm: GeneralLlm | None
     parser_llm: GeneralLlm
+    forecaster_count: int = 3
     stacking_fallback_on_failure: bool = True
     stacking_randomize_order: bool = True
     stacking_spread_thresholds: dict[str, float] = field(default_factory=dict)
@@ -235,7 +237,7 @@ class AggregationPipeline:
             )
         )
 
-        mismatch, reason = detect_unit_mismatch(percentile_list, question)  # type: ignore[arg-type]
+        mismatch, reason = detect_unit_mismatch(percentile_list, question)
         if mismatch:
             logger.error(
                 f"Unit mismatch likely for Q {qid} | URL {page_url} | reason={reason}. Withholding prediction."
@@ -302,12 +304,13 @@ class AggregationPipeline:
             # sets PLATT_CALIBRATION_ENABLED, and the standing operator decision is that
             # fitted calibration layers are not a lever, so this is recorded rather than
             # wired. Whoever turns Platt on decides whether a floored single-survivor value
-            # should also be calibrated and in which order (see FUTURE.md's calibration
+            # should also be calibrated and in which order (see backlog decision-1 "Calibration and post-hoc layers"
             # entry, which carries the same note).
             if (
                 isinstance(question, BinaryQuestion)
                 and qkey is not None
                 and self.skip_reasons.get(qkey) == "single_forecaster"
+                and self.forecaster_count > 1
             ):
                 return self._floor_single_survivor_binary(cast(float, lone), qkey)
             # setdefault: a pre-stacked output re-enters here after stack_predictions already recorded it.
@@ -321,13 +324,7 @@ class AggregationPipeline:
             # is empty and majority_votes_discrete([]) is False).
             return self._maybe_snap_to_integers(lone, question)
 
-        # CONDITIONAL_STACKING uses MEDIAN; regular STACKING uses MEAN; per-bin members are pooled
-        base_combine_strategy = self._numeric_combine_strategy(
-            question,
-            AggregationStrategy.MEDIAN
-            if self.strategy == AggregationStrategy.CONDITIONAL_STACKING
-            else AggregationStrategy.MEAN,
-        )
+        base_combine_strategy = self._base_combine_strategy(question)
         strategy_name = base_combine_strategy.value
         self._log_base_combine_strategy(len(predictions), strategy_name, expected=expected)
 
@@ -429,9 +426,8 @@ class AggregationPipeline:
             )
             self.outcomes[qid_for_outcome] = "primary"
             return self._adopt_stacked(stacked, question)
-        # Deliberate fallback ladder: ANY primary-stacker failure (timeout, API, parse)
-        # degrades to the fallback LLM rather than dropping the question.
-        except Exception as primary_exc:  # HARNESS-SCAN-EXEMPT-broad-except
+        # Provider, parsing and unit-guard failures move to the next stacker rung.
+        except (openai.APIError, RuntimeError, TimeoutError, ValueError, ValueExtractionError) as primary_exc:
             if not self.stacking_fallback_on_failure:
                 raise
 
@@ -462,23 +458,22 @@ class AggregationPipeline:
                 )
                 self.outcomes[qid_for_outcome] = "fallback_llm"
                 return self._adopt_stacked(stacked, question)
-            # Boundary, last rung of the ladder: fallback-stacker failure degrades to MEDIAN,
-            # never drops the question. Narrowing here would turn an unexpected stacker
-            # failure into a lost forecast.
-            except Exception as fallback_exc:  # noqa: BLE001  # HARNESS-SCAN-EXEMPT-broad-except
+            # Boundary, last rung of the ladder: fallback-stacker failure degrades to the base
+            # combine, never drops the question.
+            except (openai.APIError, RuntimeError, TimeoutError, ValueError, ValueExtractionError) as fallback_exc:
                 self.counters.stacker_fallback_failed_count += 1
                 self.counters.stacking_fallback_count += 1
                 logger.error(
                     "STACKER_FALLBACK_FAILED: fallback stacker also failed on Q %s (%s: %s); "
-                    "falling back to MEDIAN aggregation",
+                    "falling back to the base combine",
                     question.id_of_question,
                     type(fallback_exc).__name__,
                     fallback_exc,
                 )
-                self.outcomes[qid_for_outcome] = "fallback_median"
-                return self._median_fallback(predictions, question)
+                self.outcomes[qid_for_outcome] = "fallback_base_mean"
+                return self._base_combine_fallback(predictions, question)
 
-    def _median_fallback(
+    def _base_combine_fallback(
         self,
         predictions: list[PredictionTypes],
         question: MetaculusQuestion,
@@ -486,8 +481,8 @@ class AggregationPipeline:
         combined = self._combine_by_type(
             predictions,
             question,
-            self._numeric_combine_strategy(question, AggregationStrategy.MEDIAN),
-            error_context="MEDIAN fallback",
+            self._base_combine_strategy(question),
+            error_context="base-combine fallback",
         )
         return self._apply_platt_calibration(self._maybe_snap_to_integers(combined, question), question)
 
@@ -507,15 +502,22 @@ class AggregationPipeline:
         question 651's 12-bin grid). The pointwise MEAN of the CDFs is the CDF of the mixture PMF,
         so every believed bin keeps a third of the mass a member gave it (+69), and
         ``aggregate_numeric(..., "mean")`` already computes it. The elicitation is decided per
-        question, so an ensemble never mixes the two kinds of member; percentile members keep the
-        median on both platforms, and binary and MC questions are untouched.
+        question, so an ensemble never mixes the two kinds of member. Production's CONDITIONAL_STACKING
+        does not reach this: it pools every CDF question by MEAN,
+        so the rule matters only under an explicit MEDIAN strategy, such as a backtest arm.
         """
         if isinstance(question, (NumericQuestion, DateQuestion)) and elicit_per_bin(numeric_view(question)):
             return AggregationStrategy.MEAN
-        # Fork-only: every median path passes through here, so this one line swaps it for the blend.
+        # Fork-only: swaps the median for the blend; _base_combine_strategy routes through here.
         if strategy == AggregationStrategy.MEDIAN and blend_aggregation_enabled():
             return AggregationStrategy.BLEND
         return strategy
+
+    def _base_combine_strategy(self, question: MetaculusQuestion) -> AggregationStrategy:
+        """Upstream's MEAN, or the fork's blend when its flag is on (per-bin members keep the MEAN)."""
+        if blend_aggregation_enabled():
+            return self._numeric_combine_strategy(question, AggregationStrategy.MEDIAN)
+        return AggregationStrategy.MEAN
 
     def _record_numeric_combine_method(self, question: MetaculusQuestion, method: str) -> None:
         """Remember how a numeric or date question's members were combined; the aggregation seam pops it."""
@@ -536,9 +538,10 @@ class AggregationPipeline:
             "Aggregating %s predictions with %s", self._prediction_type_label(first_prediction), self.strategy.value
         )
 
-        effective_strategy = self._numeric_combine_strategy(
-            question,
-            AggregationStrategy.MEDIAN if self.strategy == AggregationStrategy.CONDITIONAL_STACKING else self.strategy,
+        effective_strategy = (
+            AggregationStrategy.MEAN
+            if self.strategy == AggregationStrategy.CONDITIONAL_STACKING
+            else self._numeric_combine_strategy(question, self.strategy)
         )
 
         combined = self._combine_by_type(predictions, question, effective_strategy, error_context="aggregation")
@@ -593,16 +596,16 @@ class AggregationPipeline:
         first = predictions[0]
         if isinstance(first, (int, float)):
             values = [float(p) for p in predictions if isinstance(p, (int, float))]
-            return combine_binary_predictions(values, strategy)  # type: ignore[return-value]
+            return combine_binary_predictions(values, strategy)
         if isinstance(first, NumericDistribution) and isinstance(question, (NumericQuestion, DateQuestion)):
             numeric_preds = [p for p in predictions if isinstance(p, NumericDistribution)]
             self._record_numeric_combine_method(question, strategy.value)
             # A date question's members live on the epoch-seconds axis; the combiner reads the
             # bounds and grid off the same view, so the ensemble CDF carries is_date too.
-            return combine_numeric_predictions(numeric_preds, numeric_view(question), strategy)  # type: ignore[return-value]
+            return combine_numeric_predictions(numeric_preds, numeric_view(question), strategy)
         if isinstance(first, PredictedOptionList):
             mc_preds = [p for p in predictions if isinstance(p, PredictedOptionList)]
-            return combine_multiple_choice_predictions(mc_preds, strategy)  # type: ignore[return-value]
+            return combine_multiple_choice_predictions(mc_preds, strategy)
         raise ValueError(f"Unsupported prediction type for {error_context}: {type(first)}")
 
     def _apply_platt_calibration(self, prediction: PredictionTypes, question: MetaculusQuestion) -> PredictionTypes:

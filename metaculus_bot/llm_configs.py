@@ -4,11 +4,14 @@ Keeping these objects in a single module avoids merge-conflicts and makes it
 possible to tweak/benchmark models without touching application code.
 """
 
-from typing import Any
+import logging
+import os
+from typing import Any, Literal, TypedDict
 
 from forecasting_tools import GeneralLlm
 
-from metaculus_bot.fallback_openrouter import build_llm_with_openrouter_fallback
+from metaculus_bot.constants import OPENROUTER_OUTPUT_TOKEN_LIMIT, PERSONAL_ANTHROPIC_KEY_ENV, env_flag_enabled
+from metaculus_bot.fallback_openrouter import DirectAnthropicFallbackLlm, build_llm_with_openrouter_fallback
 
 __all__ = [
     "DISAGREEMENT_ANALYZER_LLM",
@@ -28,7 +31,7 @@ __all__ = [
 # injected 0 when the arg was omitted); top_p flows via **kwargs and is never set.
 REASONING_MODEL_CONFIG: dict[str, Any] = {
     "temperature": None,
-    "max_tokens": 64_000,  # Prevent truncation; all current forecasters/stackers support 64k output
+    "max_tokens": OPENROUTER_OUTPUT_TOKEN_LIMIT,  # Combined reasoning + answer; see docs/output_token_budgets.md.
     "stream": False,
     "timeout": 480,
     "allowed_tries": 3,
@@ -39,7 +42,7 @@ REASONING_MODEL_CONFIG: dict[str, Any] = {
 # left unset.
 UTILITY_MODEL_CONFIG: dict[str, Any] = {
     "temperature": None,
-    "max_tokens": 32_000,
+    "max_tokens": OPENROUTER_OUTPUT_TOKEN_LIMIT,
     "stream": False,
     "timeout": 300,
     "allowed_tries": 3,
@@ -63,24 +66,26 @@ _FORECASTER_CONFIG = {**REASONING_MODEL_CONFIG, "allowed_tries": 1}
 def forecaster_role(model: str) -> str:
     """``forecaster:<vendor>`` for an ``openrouter/<vendor>/<model>`` roster slug.
 
-    The CREDIT_ROLE_SPEND spend line every roster slot books under. The roster is
-    latest-per-vendor, one slot each, so the VENDOR is the stable identity of a slot
-    across model rotations — a per-model role would start a new time series at every swap
-    and defeat the era-over-era cost comparison this exists for.
+    The Fable slot has its own role. Other slots retain their vendor roles so their
+    cost histories remain comparable across model rotations.
     """
     parts = model.split("/")
     if len(parts) < 3 or parts[0] != "openrouter":
         raise ValueError(f"forecaster_role expects an openrouter/<vendor>/<model> slug, got {model!r}")
+    if parts[1] == "anthropic" and "fable" in parts[2]:
+        return "forecaster:anthropic_fable"
     return f"forecaster:{parts[1]}"
 
 
 def _forecaster_slot(model: str, **kwargs: Any) -> GeneralLlm:
-    """One roster member, booked in the CREDIT_ROLE_SPEND ledger under ``forecaster:<vendor>``.
+    """One roster member, booked in the CREDIT_ROLE_SPEND ledger under ``forecaster:<vendor>``, or ``forecaster:anthropic_fable`` for Fable.
 
     The role is derived from the slug rather than written beside it so a roster swap cannot
     leave a slot mislabeled.
     """
-    return build_llm_with_openrouter_fallback(model=model, role=forecaster_role(model), **_FORECASTER_CONFIG, **kwargs)
+    return build_llm_with_openrouter_fallback(
+        model=model, role=forecaster_role(model), **{**_FORECASTER_CONFIG, **kwargs}
+    )
 
 
 # SEASON-START RITUAL (operator, not an implementing session): resolve "latest per vendor"
@@ -90,64 +95,116 @@ def _forecaster_slot(model: str, **kwargs: Any) -> GeneralLlm:
 #   curl -s https://openrouter.ai/api/v1/models | jq -r '.data[] | [.id, .created] | @tsv' | sort
 # filtered per vendor prefix (openai/, anthropic/, google/, x-ai/); what to check on the
 # result is in docs/operations.md "Season-start checklist". Any change here is a config-era
-# boundary for residual analysis, so make it once, before the first question.
-FORECASTER_LLMS: list[GeneralLlm] = [
-    # 2026-07-20: forecaster roster dropped from 6 to a 3-member latest-per-vendor
-    # triple (1 OpenAI / 1 Anthropic / 1 Google). This is the SECOND roster change
-    # on 2026-07-20 and supersedes the morning fable-5 → opus-4.7 swap (7a76df6) as
-    # the config-era boundary for residual analysis. Removed: gpt-5.5,
-    # claude-opus-4.7, grok-4.5. Two adversarially-verified analyses
-    # (scratch/ensemble_3member_audit_2026-07-20/ +
-    # scratch/ensemble_power_model_2026-07-20/) found the triple non-inferior on
-    # binary/MC and only a fragile numeric lean toward the full roster (+3.24,
-    # 95% CI [-2.5, +9.1], P(loss>1pt/Q)=0.80, driven by 2 questions) — accepted as
-    # a ship-and-watch bet; see FUTURE.md "Frozen-triple numeric watch". Dropping
-    # grok (x-ai, 404s on the donated key) also ends routine personal-key forecaster
-    # spend: only the gemini-3.1-pro-preview personal-key PIN bills
-    # OPENROUTER_API_KEY now; the other two slots route via the donated key.
-    # (Dates anchor config eras for residual analysis.)
-    #
-    # OpenAI flagship. 2026-07-20: effort xhigh -> high. The
-    # reasoning-effort audit (scratch/reasoning_effort_audit_2026-07-20/) found
-    # default->high clearly worth it but high->xhigh UNMEASURED, so we stop paying
-    # the unmeasured premium here (the three slots measure within 12% of each other,
-    # $0.24 to $0.27 a question, 2026-09-09). opus-4.8 keeps xhigh below as the remaining premium bet
-    # (FUTURE.md "Price the high->xhigh reasoning-effort premium"). (2026-07-15
-    # had bumped this high -> xhigh.) GPT-6.1 Sol supports low, medium, high,
-    # xhigh and max reasoning effort per the official model documentation.
-    # 2026-09-22: sol -> gpt-6-sol (GPT-6 release) and high -> xhigh (operator), matching the
-    # Anthropic slot; a single prod-prompt timing probe checked it against FORECASTER_SOFT_DEADLINE.
-    # 2026-09-29: gpt-6-sol -> gpt-6.1-sol; effort and deadline settings unchanged.
-    _forecaster_slot(
-        "openrouter/openai/gpt-6.1-sol",
-        reasoning={"effort": "xhigh"},
-    ),
-    # Anthropic slot. 2026-07-15: enabled:True (provider-default adaptive thinking)
-    # -> explicit effort=xhigh. Anthropic also exposes "max" one tier above xhigh —
-    # held back deliberately for latency: unbounded adaptive thinking caused silent
-    # FORECASTER_SOFT_DEADLINE stalls on the retired opus-4.6 slot, e.g. Q14333 on
-    # 2026-05-07.
-    # 2026-09-22: opus-4.8 -> opus-5.5 (Anthropic release), and extra_body={"verbosity": "high"}
-    # REMOVED. On Anthropic, OpenRouter maps BOTH verbosity and reasoning.effort onto the one
-    # output_config.effort knob and "verbosity wins if both are passed" (OpenRouter Claude 4.7
-    # migration guide), so this slot had been running at effort HIGH, not the xhigh declared here,
-    # since at least 2026-02. Never send verbosity alongside reasoning.effort on an Anthropic slot.
-    _forecaster_slot(
-        "openrouter/anthropic/claude-opus-5.5",
-        reasoning={"effort": "xhigh"},
-    ),
-    # Google slot. No explicit reasoning-effort kwarg — gemini-3.1-pro-preview has
-    # no xhigh tier and uses provider defaults. PINNED to the personal
-    # OPENROUTER_API_KEY via the DONATED_KEY_BLOCKED_GOOGLE_MODELS blocklist in
-    # fallback_openrouter (the donated key routes it through a free-tier Google
-    # AI Studio BYOK integration with quota 0, so it would 429 there); see the
-    # TODO(gemini-3.1-pro-donated) tag pending the Metaculus-side BYOK fix.
-    _forecaster_slot("openrouter/google/gemini-3.1-pro-preview"),
+# boundary for residual analysis: one merge, labelled in performance_analysis/eras.py.
+SOL_FORECASTER = _forecaster_slot("openrouter/openai/gpt-6.1-sol", reasoning={"effort": "high"})
+# High matches GAP_FILL_V2_DEFAULT_CONFIG, whose conversation this member continues to forecast.
+OPUS_FORECASTER = _forecaster_slot("openrouter/anthropic/claude-opus-5.6", reasoning={"effort": "high"})
+ASTRA_FORECASTER = _forecaster_slot("openrouter/openai/gpt-6.3-astra", reasoning={"effort": "high"})
+FORECASTER_LLMS: list[GeneralLlm] = [SOL_FORECASTER, OPUS_FORECASTER, ASTRA_FORECASTER]
+MANTIC_FALLBACK_FORECASTER = SOL_FORECASTER
+
+# Fork-only: a cheaper roster for a small donated grant, all billed to the donated key (FORK.md "Cost settings").
+FORK_CHEAP_ROSTER_ENABLED_ENV: str = "FORK_CHEAP_ROSTER_ENABLED"
+FORK_CHEAP_FORECASTER_LLMS: list[GeneralLlm] = [
+    _forecaster_slot("openrouter/openai/gpt-6.1-sol", reasoning={"effort": "medium"}),
+    _forecaster_slot("openrouter/anthropic/claude-sonnet-5.6", reasoning={"effort": "medium"}),
+    _forecaster_slot("openrouter/openai/gpt-6.1-terra", reasoning={"effort": "medium"}),
 ]
 
 
-def _forecaster_display_name(llm: GeneralLlm) -> str:
-    """Short label for a forecaster (e.g. 'claude-opus-5.5') — strips the 'openrouter/<provider>/' prefix.
+def metaculus_forecasters() -> list[GeneralLlm]:
+    """Upstream's roster, or the fork's cheaper one when its flag is on."""
+    return FORK_CHEAP_FORECASTER_LLMS if env_flag_enabled(FORK_CHEAP_ROSTER_ENABLED_ENV) else FORECASTER_LLMS
+
+
+# OpenRouter model catalog and endpoint listings read keylessly on 2026-12-03; prices are USD per million tokens.
+class ForecasterBacktestRoute(TypedDict):
+    provider_only: str
+    upstream_provider: str
+    key_route: Literal["shared", "personal"]
+    input_usd_per_m: float
+    output_usd_per_m: float
+    cache_read_usd_per_m: float
+    cache_write_usd_per_m: float
+    batch_input_usd_per_m: float
+    batch_output_usd_per_m: float
+    batch_cache_read_usd_per_m: float
+    batch_cache_write_usd_per_m: float
+
+
+FORECASTER_BACKTEST_ROUTES: dict[str, ForecasterBacktestRoute] = {
+    "openai/gpt-6.1-sol": {
+        "provider_only": "openai",
+        "upstream_provider": "OpenAI",
+        "key_route": "shared",
+        "input_usd_per_m": 2.0,
+        "output_usd_per_m": 10.0,
+        "cache_read_usd_per_m": 0.1,
+        "cache_write_usd_per_m": 2.5,
+        "batch_input_usd_per_m": 1.0,
+        "batch_output_usd_per_m": 5.0,
+        "batch_cache_read_usd_per_m": 0.05,
+        "batch_cache_write_usd_per_m": 1.25,
+    },
+    # GPT-6.3 Astra pricing verified against the live OpenRouter catalog on 2026-12-11.
+    "openai/gpt-6.3-astra": {
+        "provider_only": "openai",
+        "upstream_provider": "OpenAI",
+        "key_route": "shared",
+        "input_usd_per_m": 8.0,
+        "output_usd_per_m": 40.0,
+        "cache_read_usd_per_m": 0.4,
+        "cache_write_usd_per_m": 10.0,
+        "batch_input_usd_per_m": 4.0,
+        "batch_output_usd_per_m": 20.0,
+        "batch_cache_read_usd_per_m": 0.2,
+        "batch_cache_write_usd_per_m": 5.0,
+    },
+    # Opus 5.6 pricing and Anthropic endpoint verified against OpenRouter on 2026-12-21.
+    "anthropic/claude-opus-5.6": {
+        "provider_only": "anthropic",
+        "upstream_provider": "Anthropic",
+        "key_route": "shared",
+        "input_usd_per_m": 4.0,
+        "output_usd_per_m": 20.0,
+        "cache_read_usd_per_m": 0.2,
+        "cache_write_usd_per_m": 5.0,
+        "batch_input_usd_per_m": 2.0,
+        "batch_output_usd_per_m": 10.0,
+        "batch_cache_read_usd_per_m": 0.1,
+        "batch_cache_write_usd_per_m": 2.5,
+    },
+    "anthropic/claude-fable-5.2": {
+        "provider_only": "anthropic",
+        "upstream_provider": "Anthropic",
+        "key_route": "shared",
+        "input_usd_per_m": 8.0,
+        "output_usd_per_m": 40.0,
+        "cache_read_usd_per_m": 0.2,
+        "cache_write_usd_per_m": 10.0,
+        "batch_input_usd_per_m": 4.0,
+        "batch_output_usd_per_m": 20.0,
+        "batch_cache_read_usd_per_m": 0.1,
+        "batch_cache_write_usd_per_m": 5.0,
+    },
+    "google/gemini-4-argon": {
+        "provider_only": "google-ai-studio",
+        "upstream_provider": "Google AI Studio",
+        "key_route": "personal",
+        "input_usd_per_m": 4.0,
+        "output_usd_per_m": 20.0,
+        "cache_read_usd_per_m": 0.2,
+        "cache_write_usd_per_m": 0.375,
+        "batch_input_usd_per_m": 2.0,
+        "batch_output_usd_per_m": 10.0,
+        "batch_cache_read_usd_per_m": 0.1,
+        "batch_cache_write_usd_per_m": 0.375,
+    },
+}
+
+
+def forecaster_display_name(llm: GeneralLlm) -> str:
+    """Short label for a forecaster (e.g. 'claude-opus-5.6') — strips the 'openrouter/<provider>/' prefix.
 
     Used by performance_analysis.parsing to map 'Forecaster N' labels in bot comments
     back to a model name without having to hand-maintain a parallel list.
@@ -155,7 +212,23 @@ def _forecaster_display_name(llm: GeneralLlm) -> str:
     return llm.model.rsplit("/", 1)[-1]
 
 
-FORECASTER_MODEL_NAMES: list[str] = [_forecaster_display_name(llm) for llm in FORECASTER_LLMS]
+FORECASTER_MODEL_NAMES: list[str] = [forecaster_display_name(llm) for llm in FORECASTER_LLMS]
+
+MANTIC_DIRECT_OPUS_MODEL = "anthropic/claude-opus-5-6"
+
+
+def mantic_forecasters() -> list[GeneralLlm]:
+    """Use the personal Anthropic key for Mantic when it is configured."""
+    api_key = os.getenv(PERSONAL_ANTHROPIC_KEY_ENV)
+    if not api_key:
+        logging.getLogger(__name__).info("Personal Anthropic key unset; Mantic forecasters use OpenRouter")
+        return [OPUS_FORECASTER]
+    return [
+        DirectAnthropicFallbackLlm(
+            OPUS_FORECASTER, MANTIC_DIRECT_OPUS_MODEL, api_key, forecaster_role(OPUS_FORECASTER.model)
+        )
+    ]
+
 
 # Summarizer: compresses raw AskNews article markdown into an analyst briefing
 # (AskNews-only; all other providers already emit LLM prose). sol → terra
@@ -174,8 +247,9 @@ FORECASTER_MODEL_NAMES: list[str] = [_forecaster_display_name(llm) for llm in FO
 # 2026-09-22: terra -> gpt-6-sol. Terra has no GPT-6 successor, so every Terra role
 # moves to Sol 6 at the same (low) effort it ran at.
 # 2026-09-29: gpt-6-sol -> gpt-6.1-sol; role settings unchanged.
+# 2026-10-26: gpt-6.1-sol -> gpt-6.1-terra (half Sol's price) now that GPT-6.1 has a Terra tier; effort unchanged.
 SUMMARIZER_LLM: GeneralLlm = build_llm_with_openrouter_fallback(
-    "openrouter/openai/gpt-6.1-sol",
+    "openrouter/openai/gpt-6.1-terra",
     role="summarizer",
     reasoning={"effort": "low"},
     **{**UTILITY_MODEL_CONFIG, "allowed_tries": 1},
@@ -216,15 +290,16 @@ RESEARCHER_LLM = SUMMARIZER_LLM
 STACKER_LLM: GeneralLlm = build_llm_with_openrouter_fallback(
     # 2026-07-20: fable-5 → opus-4.8 (fable-5 pulled from BOTH roles after
     # content=None failures in the 2026-07-19 test_bot run — see the forecaster-slot
-    # comment above + FUTURE.md). Stacking is prod-disabled, so this is
-    # backtest/ablation-only exposure today. 2026-09-22: opus-4.8 -> opus-5.5
+    # comment above + backlog task-34 "claude-fable-5 for the Anthropic forecaster slots"). Stacking is prod-disabled, so this is
+    # backtest-only exposure today. 2026-09-22: opus-4.8 -> opus-5.5
     # (Anthropic release); verbosity removed, since it overrode reasoning.effort (see the
     # forecaster slot above). Anthropic uses
     # effort-based adaptive thinking, not a max_tokens budget. Live-verified
     # OpenRouter effort enum: none/minimal/low/medium/high/xhigh/max.
     # effort=xhigh matches the forecaster slot; "max" (one tier above xhigh) is
     # deliberately held back for latency — the stacker runs under STACKER_SOFT_DEADLINE.
-    "openrouter/anthropic/claude-opus-5.5",
+    # 2026-12-21: Opus 5.6 replaces 5.5 in all configured slots; effort unchanged.
+    "openrouter/anthropic/claude-opus-5.6",
     role="stacker",
     reasoning={"effort": "xhigh"},
     **{**REASONING_MODEL_CONFIG, "allowed_tries": 1},

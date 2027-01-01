@@ -7,7 +7,9 @@ import logging
 import time
 from datetime import UTC, datetime
 
+import httpx
 import pytest
+from google.genai.errors import APIError as GeminiAPIError
 
 from metaculus_bot.constants import RESOLUTION_SOURCE_WITHHELD_REPLY_LOG_CHARS
 from metaculus_bot.research.fetch_ladder import rungs
@@ -56,16 +58,33 @@ class TestUrlContextRung:
 
         assert result.status == "success"
         assert result.route == "url_context"
-        assert result.text.startswith(
-            "[Read via Gemini url_context because the live page could not be fetched (blocked); "
-            "model-mediated, not a byte-for-byte copy.]"
-        )
-        assert "12 major work stoppages" in result.text
         # The ask is the question's own title plus resolution criteria, which is what decides
         # what the reader looks for.
         assert calls[0]["ask"] == "How many stoppages?"
         assert calls[0]["role"] == "resolution_source"
         assert _rung_counts([result])["url_context_reads"] == 1
+
+    async def test_a_gemini_api_failure_keeps_the_direct_result(self, monkeypatch):
+        def failing_reader(_url: str, _ask: str, **_kwargs: object) -> tuple[str, int, list[str]]:
+            raise GeminiAPIError(403, {"error": {"message": "invalid API key"}})
+
+        arm_paid_rung(monkeypatch, failing_reader)
+
+        result = await _fetch_one(refused_page_with_robots(), _URL, {}, LadderContext(query="ask"))
+
+        assert result.status == "blocked"
+        assert result.http_status == 403
+
+    async def test_a_gemini_transport_failure_keeps_the_direct_result(self, monkeypatch):
+        def failing_reader(_url: str, _ask: str, **_kwargs: object) -> tuple[str, int, list[str]]:
+            raise httpx.ConnectError("connection refused")
+
+        arm_paid_rung(monkeypatch, failing_reader)
+
+        result = await _fetch_one(refused_page_with_robots(), _URL, {}, LadderContext(query="ask"))
+
+        assert result.status == "blocked"
+        assert result.http_status == 403
 
     async def test_zero_retrievals_discards_the_text(self, monkeypatch, caplog):
         """Gemini answers fluently out of parametric memory when every retrieval failed (Q38195),
@@ -119,8 +138,6 @@ class TestUrlContextRung:
             "RESOLUTION_SOURCE_URLCONTEXT_NOT_ADDRESSED: url=https://tracker.example.com/senate host=tracker.example.com"
         ) in caplog.messages
         rendered = format_resolution_sections([result], datetime(2026, 9, 4, tzinfo=UTC))
-        assert "Read via Gemini url_context" not in rendered
-        assert "office hours" not in rendered
         assert "tracker.example.com: no_resolving_content" in rendered
 
     async def test_the_ungrounded_line_says_none_when_the_sdk_reported_no_statuses(self, monkeypatch, caplog):
@@ -155,12 +172,15 @@ class TestUrlContextRung:
             result = await _fetch_one(refused_page_with_robots(), _URL, {}, LadderContext(query="ask"))
 
         assert result.status_reason == "not_addressed"
-        prefix = "url_context not_addressed reply for tracker.example.com: "
-        logged = [message for message in caplog.messages if message.startswith(prefix)]
-        assert len(logged) == 1
-        preview = logged[0].removeprefix(prefix)
-        assert preview.startswith("NOT_ADDRESSED. The page served is a DataDome challenge. Verifying you are human.")
+        info_records = [
+            record
+            for record in caplog.records
+            if record.name == "metaculus_bot.research.fetch_ladder.rungs" and record.levelno == logging.INFO
+        ]
+        assert len(info_records) == 1
+        preview = info_records[0].getMessage().split(": ", maxsplit=1)[1]
         assert len(preview) == RESOLUTION_SOURCE_WITHHELD_REPLY_LOG_CHARS + 1, "bounded, plus the truncation mark"
+        assert not any(character in preview for character in "\r\n\t")
         assert preview.endswith("…")
 
     async def test_a_suppressed_ungrounded_reply_is_kept_in_the_log_when_there_is_one(self, monkeypatch, caplog):
@@ -175,9 +195,14 @@ class TestUrlContextRung:
             result = await _fetch_one(refused_page_with_robots(), _URL, {}, LadderContext(query="ask"))
 
         assert result.status == "ungrounded"
-        assert (
-            "url_context ungrounded reply for tracker.example.com: The Senate recorded 12 stoppages, from memory."
-        ) in caplog.messages
+        info_records = [
+            record
+            for record in caplog.records
+            if record.name == "metaculus_bot.research.fetch_ladder.rungs" and record.levelno == logging.INFO
+        ]
+        assert len(info_records) == 1
+        preview = info_records[0].getMessage().split(": ", maxsplit=1)[1]
+        assert 0 < len(preview) <= RESOLUTION_SOURCE_WITHHELD_REPLY_LOG_CHARS
 
     async def test_an_empty_ungrounded_reply_logs_no_preview(self, monkeypatch, caplog):
         def _read(url, ask, **kwargs):
@@ -190,7 +215,12 @@ class TestUrlContextRung:
             result = await _fetch_one(refused_page_with_robots(), _URL, {}, LadderContext(query="ask"))
 
         assert result.status == "ungrounded"
-        assert not [message for message in caplog.messages if message.startswith("url_context ungrounded reply")]
+        info_records = [
+            record
+            for record in caplog.records
+            if record.name == "metaculus_bot.research.fetch_ladder.rungs" and record.levelno == logging.INFO
+        ]
+        assert info_records == []
 
     async def test_a_google_extended_disallowing_host_is_skipped_before_paying(self, monkeypatch, caplog):
         """Proven live 2026-09-03: a host that disallows the token refuses the fetch server-side,

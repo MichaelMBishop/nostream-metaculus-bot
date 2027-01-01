@@ -19,6 +19,11 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+import asknews_sdk
+import exa_py
+import httpx
+from asknews_sdk.errors import APIError
+
 from metaculus_bot.constants import (
     ASKNEWS_BACKOFF_SECS,
     ASKNEWS_CLIENT_ID_ENV,
@@ -31,6 +36,7 @@ from metaculus_bot.constants import (
     GOOGLE_API_KEY_ENV,
 )
 from metaculus_bot.research import providers as research_providers
+from metaculus_bot.research.agentic.types import SourcedText
 from metaculus_bot.research.gemini_client_config import gemini_retry_sleep_allowance_s
 from metaculus_bot.research.url_context_reader import run_url_context_read
 
@@ -95,12 +101,17 @@ def _mapping_or_attrs_get(item: object, *names: str) -> Any:
     return None
 
 
+def _single_line(text: str) -> str:
+    # One-line titles keep each rendered result header unambiguous for downstream parsers.
+    return " ".join(text.split())
+
+
 def _format_asknews_results(articles: list[Any]) -> str:
     if not articles:
         return "No AskNews articles found."
     lines: list[str] = []
     for article in articles:
-        title = _stringify(_mapping_or_attrs_get(article, "eng_title", "title")) or "Untitled article"
+        title = _single_line(_stringify(_mapping_or_attrs_get(article, "eng_title", "title"))) or "Untitled article"
         date = _stringify(_mapping_or_attrs_get(article, "pub_date"))
         source = _stringify(_mapping_or_attrs_get(article, "source_id")) or "unknown"
         url = _stringify(_mapping_or_attrs_get(article, "article_url"))
@@ -118,21 +129,34 @@ def _format_asknews_results(articles: list[Any]) -> str:
     return "\n".join(lines)
 
 
+def _asknews_sourced_texts(articles: list[Any]) -> list[SourcedText]:
+    sourced_texts: list[SourcedText] = []
+    for article in articles:
+        source_url = _stringify(_mapping_or_attrs_get(article, "article_url"))
+        summary = _stringify(_mapping_or_attrs_get(article, "summary"))
+        if source_url and summary:
+            sourced_texts.append(SourcedText(source_url=source_url, text=summary))
+    return sourced_texts
+
+
+def _exa_highlights(result: Any) -> list[str]:
+    highlights_raw = _mapping_or_attrs_get(result, "highlights")
+    if isinstance(highlights_raw, str):
+        return [highlights_raw]
+    if isinstance(highlights_raw, list):
+        return [_stringify(item) for item in highlights_raw if _stringify(item)]
+    return []
+
+
 def _format_exa_results(results: list[Any]) -> str:
     if not results:
         return "No Exa results found."
     lines: list[str] = []
     for result in results:
-        title = _stringify(_mapping_or_attrs_get(result, "title")) or "Untitled result"
+        title = _single_line(_stringify(_mapping_or_attrs_get(result, "title"))) or "Untitled result"
         url = _stringify(_mapping_or_attrs_get(result, "url"))
         published = _stringify(_mapping_or_attrs_get(result, "published_date", "publishedDate"))
-        highlights_raw = _mapping_or_attrs_get(result, "highlights")
-        if isinstance(highlights_raw, str):
-            highlights = [highlights_raw]
-        elif isinstance(highlights_raw, list):
-            highlights = [_stringify(item) for item in highlights_raw if _stringify(item)]
-        else:
-            highlights = []
+        highlights = _exa_highlights(result)
         lines.append(f"### {title}")
         if url:
             lines.append(f"URL: {url}")
@@ -144,6 +168,16 @@ def _format_exa_results(results: list[Any]) -> str:
         lines.append("")
     lines.pop()
     return "\n".join(lines)
+
+
+def _exa_sourced_texts(results: list[Any]) -> list[SourcedText]:
+    sourced_texts: list[SourcedText] = []
+    for result in results:
+        source_url = _stringify(_mapping_or_attrs_get(result, "url"))
+        highlights = _exa_highlights(result)
+        if source_url:
+            sourced_texts.extend(SourcedText(source_url=source_url, text=highlight) for highlight in highlights)
+    return sourced_texts
 
 
 def _is_rate_limited_error(exc: BaseException) -> bool:
@@ -166,9 +200,10 @@ async def _asknews_search_with_retry(sdk: Any, query: str, tries: int, backoff: 
                 n_articles=6,
                 return_type="both",
                 strategy="news knowledge",
+                podcasts="none",
             )
             return list(response.as_dicts or [])
-        except Exception as exc:  # HARNESS-SCAN-EXEMPT-broad-except
+        except (APIError, httpx.HTTPError) as exc:
             last_exc = exc
             # Transient-only retry, matching the primary provider's ``_is_retryable``
             # (``providers.py``). The 403011 subscription-inactive error is PERMANENT —
@@ -187,8 +222,6 @@ async def _asknews_search_with_retry(sdk: Any, query: str, tries: int, backoff: 
 
 
 async def _call_asknews_search(query: str) -> list[Any]:
-    from asknews_sdk import AsyncAskNewsSDK  # noqa: PLC0415  # HARNESS-SCAN-EXEMPT-function-level-import
-
     client_id = os.getenv(ASKNEWS_CLIENT_ID_ENV)
     secret = os.getenv(ASKNEWS_SECRET_ENV)
     if not client_id or not secret:
@@ -198,18 +231,18 @@ async def _call_asknews_search(query: str) -> list[Any]:
     backoff = float(ASKNEWS_BACKOFF_SECS)
     semaphore = research_providers.get_asknews_semaphore()
 
-    async with semaphore, AsyncAskNewsSDK(client_id=client_id, client_secret=secret, scopes={"news"}) as sdk:
-        return await _asknews_search_with_retry(sdk, query, tries, backoff)
+    async with semaphore:
+        if research_providers.asknews_out_of_credits():
+            return []
+        async with asknews_sdk.AsyncAskNewsSDK(client_id=client_id, client_secret=secret, scopes={"news"}) as sdk:
+            return await _asknews_search_with_retry(sdk, query, tries, backoff)
 
 
 async def _run_exa_search(query: str, end_published_date: str | None) -> Any:
-    import httpx  # noqa: PLC0415  # HARNESS-SCAN-EXEMPT-function-level-import
-    from exa_py import AsyncExa  # noqa: PLC0415  # HARNESS-SCAN-EXEMPT-function-level-import
-
     api_key = os.getenv(EXA_API_KEY_ENV)
     if not api_key:
         raise ValueError(f"Missing Exa API key: {EXA_API_KEY_ENV}")
-    client = AsyncExa(api_key=api_key)
+    client = exa_py.AsyncExa(api_key=api_key)
     # Inject a client-side-bounded httpx client (the SDK's default timeout is
     # 600s): a hung Exa endpoint gives up at _EXA_HTTP_TIMEOUT_S instead of
     # pinning the coroutine to the loop's wall deadline. The async client also
@@ -237,7 +270,7 @@ async def _call_exa_search(query: str, end_published_date: str | None) -> list[A
                 response = await _run_exa_search(query, end_published_date)
                 results = _mapping_or_attrs_get(response, "results")
                 return list(results) if isinstance(results, list) else []
-            except Exception as exc:  # HARNESS-SCAN-EXEMPT-broad-except
+            except (ValueError, httpx.HTTPError) as exc:
                 if attempt >= len(_EXA_RETRY_DELAYS_S) or not _is_rate_limited_error(exc):
                     raise
                 await asyncio.sleep(_EXA_RETRY_DELAYS_S[attempt])
@@ -245,18 +278,7 @@ async def _call_exa_search(query: str, end_published_date: str | None) -> list[A
 
 
 def _run_document_read_sync(url: str, ask: str) -> tuple[str, int, list[str]]:
-    """Read ``url`` via Gemini url_context. Returns ``(text, n_successful_retrievals, statuses)``.
-
-    A thin binding of this tool's own settings onto the shared reader
-    (``research/url_context_reader``), which the Tier-1 resolution-source ladder also calls.
-    It stays HERE, with this name, because ``tools.read_document`` resolves
-    ``_run_document_read_sync`` as a module attribute the suite monkeypatches — and because the
-    timeout arithmetic above is this tool's, not the reader's.
-
-    The retrieval count is returned, not discarded, because the text alone cannot tell a real
-    document read from a fluent answer out of parametric memory, and ``read_document`` grants
-    the highest verification tier the artifact renderer has.
-    """
+    """Return the answer and retrieval evidence so read_document can suppress ungrounded text."""
     api_key = os.getenv(GOOGLE_API_KEY_ENV)
     if not api_key:
         raise ValueError(f"Missing Google API key: {GOOGLE_API_KEY_ENV}")
